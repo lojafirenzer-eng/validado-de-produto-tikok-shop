@@ -50,6 +50,16 @@ import {
 import { HMAC_ROTATION_POLICY } from './src/middleware/verifyWebhookHmac.ts';
 import { reapStuckExecutionsInStore } from './src/workers/stuckExecutionReaper.ts';
 import { makeSafeId, sha256Hex, store, timingSafeEqualHex } from './src/server/store.ts';
+import {
+  checkAdminAuthRateLimit,
+  clearAdminAuthRateLimit,
+  createAdminSession,
+  getAdminAuthStatus,
+  revokeAdminSessionToken,
+  setupFirstRunAdminPassword,
+  verifyAdminPassword,
+  verifyAdminSessionToken,
+} from './src/server/adminAuth.ts';
 import type {
   ActionType,
   AuditEventType,
@@ -269,6 +279,22 @@ function evaluateCompleteness(item: z.infer<typeof IngestItemSchema>) {
   };
 }
 
+async function resolveOperatorIdentity(
+  token: string,
+): Promise<{ uid: string; email: string; name: string; decoded?: DecodedIdToken }> {
+  const adminSession = verifyAdminSessionToken(token);
+  if (adminSession) {
+    return adminSession;
+  }
+  const decoded = await adminAuth.verifyIdToken(token);
+  return {
+    uid: decoded.uid,
+    email: decoded.email ?? '',
+    name: decoded.name ?? '',
+    decoded,
+  };
+}
+
 async function requireFirebaseAuth(req: RawBodyRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -281,13 +307,18 @@ async function requireFirebaseAuth(req: RawBodyRequest, res: Response, next: Nex
     return;
   }
   try {
-    req.user = await adminAuth.verifyIdToken(token);
-    req.operatorUid = req.user.uid;
-    req.operatorActorId = req.user.email ?? req.user.uid;
-    store.getOrCreateTenant(req.user.uid, req.user.email ?? '', req.user.name ?? '');
+    const identity = await resolveOperatorIdentity(token);
+    req.user = (identity.decoded ?? {
+      uid: identity.uid,
+      email: identity.email,
+      name: identity.name,
+    }) as DecodedIdToken;
+    req.operatorUid = identity.uid;
+    req.operatorActorId = identity.email || identity.uid;
+    store.getOrCreateTenant(identity.uid, identity.email, identity.name);
     next();
   } catch (err) {
-    console.error('Firebase token verification error:', err);
+    console.error('Auth token verification error:', err);
     res.status(401).json({ error: 'Unauthorized: Invalid token' });
   }
 }
@@ -321,12 +352,17 @@ async function requireOperatorOrTokenAuth(
     return;
   }
 
-  // 2. Verifica Firebase ID Token do operador autenticado
+  // 2. Verifica sessão Admin por senha ou Firebase ID Token do operador autenticado
   try {
-    req.user = await adminAuth.verifyIdToken(token);
-    req.operatorUid = req.user.uid;
-    req.operatorActorId = req.user.email ?? req.user.uid;
-    store.getOrCreateTenant(req.user.uid, req.user.email ?? '', req.user.name ?? '');
+    const identity = await resolveOperatorIdentity(token);
+    req.user = (identity.decoded ?? {
+      uid: identity.uid,
+      email: identity.email,
+      name: identity.name,
+    }) as DecodedIdToken;
+    req.operatorUid = identity.uid;
+    req.operatorActorId = identity.email || identity.uid;
+    store.getOrCreateTenant(identity.uid, identity.email, identity.name);
     next();
   } catch {
     res.status(401).json({ error: 'Unauthorized: Invalid token' });
@@ -704,6 +740,96 @@ async function bootstrap() {
   // Healthcheck operacional
   app.get('/healthz', (_req: Request, res: Response) => {
     res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
+  });
+
+  // =========================================================================
+  // 0. AUTENTICAÇÃO ADMIN POR SENHA (PRIMEIRO ACESSO / ADMIN_PASSWORD)
+  // =========================================================================
+  app.get('/api/admin/auth/status', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(getAdminAuthStatus());
+  });
+
+  app.post('/api/admin/auth/setup', async (req: Request, res: Response) => {
+    const clientIp = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+    const rl = checkAdminAuthRateLimit(clientIp);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        error: 'Muitas tentativas. Aguarde alguns minutos e tente novamente.',
+      });
+      return;
+    }
+    const schema = z.object({
+      password: z.string().min(8).max(128),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'A senha de administrador deve ter entre 8 e 128 caracteres.',
+      });
+      return;
+    }
+    const result = await setupFirstRunAdminPassword(parsed.data.password);
+    if (!result.ok) {
+      res.status(409).json({
+        error:
+          result.code === 'already_configured'
+            ? 'A senha de administrador já está configurada via ambiente (ADMIN_PASSWORD).'
+            : 'A senha de administrador já foi definida. Use o formulário de login.',
+      });
+      return;
+    }
+    clearAdminAuthRateLimit(clientIp);
+    const session = createAdminSession();
+    store.getOrCreateTenant(session.user.uid, session.user.email, session.user.displayName);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json(session);
+  });
+
+  app.post('/api/admin/auth/login', async (req: Request, res: Response) => {
+    const clientIp = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+    const rl = checkAdminAuthRateLimit(clientIp);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({
+        error: 'Muitas tentativas. Aguarde alguns minutos e tente novamente.',
+      });
+      return;
+    }
+    const schema = z.object({
+      password: z.string().min(1).max(128),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Informe a senha de administrador.' });
+      return;
+    }
+    const status = getAdminAuthStatus();
+    if (status.mode === 'setup') {
+      res.status(409).json({
+        error: 'Nenhuma senha de administrador foi definida ainda. Defina a senha no primeiro acesso.',
+      });
+      return;
+    }
+    const valid = await verifyAdminPassword(parsed.data.password);
+    if (!valid) {
+      res.status(401).json({ error: 'Senha de administrador incorreta.' });
+      return;
+    }
+    clearAdminAuthRateLimit(clientIp);
+    const session = createAdminSession();
+    store.getOrCreateTenant(session.user.uid, session.user.email, session.user.displayName);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(session);
+  });
+
+  app.post('/api/admin/auth/logout', (req: Request, res: Response) => {
+    const authHeader = req.headers.authorization;
+    if (authHeader?.startsWith('Bearer ')) {
+      revokeAdminSessionToken(authHeader.slice('Bearer '.length).trim());
+    }
+    res.status(200).json({ ok: true });
   });
 
   // =========================================================================
@@ -1843,14 +1969,14 @@ async function bootstrap() {
       return;
     }
     try {
-      const decoded = await adminAuth.verifyIdToken(token);
-      store.getOrCreateTenant(decoded.uid, decoded.email ?? '', decoded.name ?? '');
+      const identity = await resolveOperatorIdentity(token);
+      store.getOrCreateTenant(identity.uid, identity.email, identity.name);
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
       res.flushHeaders?.();
 
-      const unsubscribe = store.subscribe(decoded.uid, (event) => {
+      const unsubscribe = store.subscribe(identity.uid, (event) => {
         res.write(`event: ${event.type}\ndata: ${JSON.stringify(event.payload)}\n\n`);
       });
 

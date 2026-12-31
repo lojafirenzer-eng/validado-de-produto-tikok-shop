@@ -8,6 +8,9 @@ export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 
+export const firebaseProjectId = firebaseConfig.projectId;
+export const firebaseAuthDomain = firebaseConfig.authDomain;
+
 export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
 export const logOut = () => signOut(auth);
 
@@ -75,14 +78,31 @@ async function testConnection() {
 
 void testConnection();
 
+let adminSessionToken: string | null = null;
+
+export function setAdminSessionToken(token: string | null): void {
+  adminSessionToken = token;
+}
+
+export function getAdminSessionToken(): string | null {
+  return adminSessionToken;
+}
+
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (adminSessionToken) {
+    headers.set('Authorization', `Bearer ${adminSessionToken}`);
+    if (typeof init.body === 'string' && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return fetch(input, { ...init, headers });
+  }
   await auth.authStateReady();
   const user = auth.currentUser;
   if (!user) {
     throw new Error('Usuário não autenticado.');
   }
   const token = await user.getIdToken();
-  const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');

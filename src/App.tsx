@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   Activity,
   BarChart3,
   Chrome,
+  Lock,
   LogOut,
   Menu,
   MessageSquare,
@@ -31,7 +32,15 @@ import type {
   TenantStateBundle,
   UserProfile,
 } from './types/domain.ts';
-import { auth, authFetch, logOut, signInWithGoogle } from './lib/firebase.ts';
+import {
+  auth,
+  authFetch,
+  firebaseProjectId,
+  getAdminSessionToken,
+  logOut,
+  setAdminSessionToken,
+  signInWithGoogle,
+} from './lib/firebase.ts';
 import {
   loadOrCreateUserWorkspace,
   persistAdPlanCreate,
@@ -84,11 +93,31 @@ interface ToastState {
   text: string;
 }
 
+interface SessionUser {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+}
+
+type AuthMode = 'none' | 'firebase' | 'admin';
+
+interface AdminAuthStatus {
+  envConfigured: boolean;
+  claimed: boolean;
+  mode: 'env' | 'claimed' | 'setup';
+}
+
 function AppShell() {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [authMode, setAuthMode] = useState<AuthMode>('none');
   const [authReady, setAuthReady] = useState(false);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+
+  const [adminAuthStatus, setAdminAuthStatus] = useState<AdminAuthStatus | null>(null);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminPasswordConfirm, setAdminPasswordConfirm] = useState('');
+  const [adminSubmitting, setAdminSubmitting] = useState(false);
 
   const [bundle, setBundle] = useState<TenantStateBundle | null>(null);
   const [diagnostics, setDiagnostics] = useState<OutcomeDiagnostic[]>([]);
@@ -101,10 +130,32 @@ function AppShell() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const authModeRef = useRef<AuthMode>('none');
+  authModeRef.current = authMode;
 
   const showToast = useCallback((tone: ToastState['tone'], text: string) => {
     setToast({ tone, text });
   }, []);
+
+  const syncFirestore = useCallback(async (fn: () => Promise<unknown>) => {
+    if (authModeRef.current !== 'firebase') return;
+    await fn();
+  }, []);
+
+  const loadAdminAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/admin/auth/status', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as AdminAuthStatus;
+      setAdminAuthStatus(data);
+    } catch {
+      // Silencioso: fallback visual mantém campo de senha disponível
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAdminAuthStatus();
+  }, [loadAdminAuthStatus]);
 
   useEffect(() => {
     if (!toast) return;
@@ -123,21 +174,124 @@ function AppShell() {
     setDiagnostics(data.diagnostics);
   }, []);
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-
+  const attachEventStream = useCallback(
+    (uid: string, token: string, persistToFirestore: boolean) => {
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
         eventSourceRef.current = null;
       }
+      const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+      eventSourceRef.current = es;
+
+      es.addEventListener('ingest_received', (ev) => {
+        void (async () => {
+          try {
+            const payload = JSON.parse((ev as MessageEvent).data) as {
+              products?: Product[];
+              metrics?: DailyMetric[];
+              summary?: { processed_items?: number; quarantined_items?: number };
+            };
+            if (persistToFirestore) {
+              if (payload.products) {
+                for (const p of payload.products) {
+                  await persistProductCreate(uid, p);
+                }
+              }
+              if (payload.metrics) {
+                for (const m of payload.metrics) {
+                  await persistDailyMetric(uid, m);
+                }
+              }
+            }
+            await refreshServerState();
+            const count = payload.summary?.processed_items ?? 0;
+            showToast('info', `Extensão Chrome sincronizou ${count} item(ns) no contrato v1.0.0.`);
+          } catch (err) {
+            console.error('Failed syncing ingest_received:', err);
+          }
+        })();
+      });
+
+      es.addEventListener('run_completed', (ev) => {
+        void (async () => {
+          try {
+            const payload = JSON.parse((ev as MessageEvent).data) as {
+              run?: DecisionRun;
+              decisions?: ProductDecision[];
+              auditLogs?: DecisionAuditLog[];
+            };
+            if (persistToFirestore) {
+              if (payload.run) await persistDecisionRun(uid, payload.run);
+              if (payload.decisions) {
+                for (const d of payload.decisions) {
+                  await persistDecisionCreate(uid, d);
+                }
+              }
+              if (payload.auditLogs) {
+                for (const log of payload.auditLogs) {
+                  await persistAuditLog(uid, log);
+                }
+              }
+            }
+            await refreshServerState();
+          } catch (err) {
+            console.error('Failed syncing run_completed:', err);
+          }
+        })();
+      });
+
+      es.addEventListener('execution_updated', (ev) => {
+        void (async () => {
+          try {
+            const payload = JSON.parse((ev as MessageEvent).data) as {
+              decision?: ProductDecision;
+              execution?: DecisionExecution;
+              auditLog?: DecisionAuditLog;
+            };
+            if (persistToFirestore) {
+              if (payload.execution) await persistExecutionUpdate(uid, payload.execution);
+              if (payload.decision) await persistDecisionExecuted(uid, payload.decision);
+              if (payload.auditLog) await persistAuditLog(uid, payload.auditLog);
+            }
+            await refreshServerState();
+          } catch (err) {
+            console.error('Failed syncing execution_updated:', err);
+          }
+        })();
+      });
+    },
+    [refreshServerState, showToast],
+  );
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      if (!nextUser && getAdminSessionToken()) {
+        setAuthReady(true);
+        return;
+      }
+
+      setAuthReady(true);
 
       if (!nextUser) {
+        if (eventSourceRef.current) {
+          eventSourceRef.current.close();
+          eventSourceRef.current = null;
+        }
+        setAuthMode('none');
+        setUser(null);
         setBundle(null);
         setDiagnostics([]);
         return;
       }
+
+      // Firebase sign-in supersedes any local admin session
+      setAdminSessionToken(null);
+      setAuthMode('firebase');
+      setUser({
+        uid: nextUser.uid,
+        email: nextUser.email,
+        displayName: nextUser.displayName,
+      });
 
       setLoadingWorkspace(true);
       try {
@@ -162,79 +316,7 @@ function AppShell() {
 
         // Abre canal SSE para refletir ingestões da extensão Chrome e workers assíncronos
         const idToken = await nextUser.getIdToken();
-        const es = new EventSource(`/api/events?token=${encodeURIComponent(idToken)}`);
-        eventSourceRef.current = es;
-
-        es.addEventListener('ingest_received', (ev) => {
-          void (async () => {
-            try {
-              const payload = JSON.parse((ev as MessageEvent).data) as {
-                products?: Product[];
-                metrics?: DailyMetric[];
-                summary?: { processed_items?: number; quarantined_items?: number };
-              };
-              if (payload.products) {
-                for (const p of payload.products) {
-                  await persistProductCreate(nextUser.uid, p);
-                }
-              }
-              if (payload.metrics) {
-                for (const m of payload.metrics) {
-                  await persistDailyMetric(nextUser.uid, m);
-                }
-              }
-              await refreshServerState();
-              const count = payload.summary?.processed_items ?? 0;
-              showToast('info', `Extensão Chrome sincronizou ${count} item(ns) no contrato v1.0.0.`);
-            } catch (err) {
-              console.error('Failed syncing ingest_received to Firestore:', err);
-            }
-          })();
-        });
-
-        es.addEventListener('run_completed', (ev) => {
-          void (async () => {
-            try {
-              const payload = JSON.parse((ev as MessageEvent).data) as {
-                run?: DecisionRun;
-                decisions?: ProductDecision[];
-                auditLogs?: DecisionAuditLog[];
-              };
-              if (payload.run) await persistDecisionRun(nextUser.uid, payload.run);
-              if (payload.decisions) {
-                for (const d of payload.decisions) {
-                  await persistDecisionCreate(nextUser.uid, d);
-                }
-              }
-              if (payload.auditLogs) {
-                for (const log of payload.auditLogs) {
-                  await persistAuditLog(nextUser.uid, log);
-                }
-              }
-              await refreshServerState();
-            } catch (err) {
-              console.error('Failed syncing run_completed to Firestore:', err);
-            }
-          })();
-        });
-
-        es.addEventListener('execution_updated', (ev) => {
-          void (async () => {
-            try {
-              const payload = JSON.parse((ev as MessageEvent).data) as {
-                decision?: ProductDecision;
-                execution?: DecisionExecution;
-                auditLog?: DecisionAuditLog;
-              };
-              if (payload.execution) await persistExecutionUpdate(nextUser.uid, payload.execution);
-              if (payload.decision) await persistDecisionExecuted(nextUser.uid, payload.decision);
-              if (payload.auditLog) await persistAuditLog(nextUser.uid, payload.auditLog);
-              await refreshServerState();
-            } catch (err) {
-              console.error('Failed syncing execution_updated to Firestore:', err);
-            }
-          })();
-        });
+        attachEventStream(nextUser.uid, idToken, true);
       } catch (err) {
         console.error('Workspace load error:', err);
         showToast(
@@ -253,20 +335,120 @@ function AppShell() {
         eventSourceRef.current = null;
       }
     };
-  }, [refreshServerState, showToast]);
+  }, [attachEventStream, showToast]);
 
   const handleSignIn = async () => {
     setSigningIn(true);
     try {
       await signInWithGoogle();
     } catch (err) {
-      showToast(
-        'error',
-        err instanceof Error ? err.message : 'Não foi possível concluir o login com Google.',
-      );
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      const message =
+        err instanceof Error ? err.message : 'Não foi possível concluir o login com Google.';
+      if (code === 'auth/unauthorized-domain' || message.includes('auth/unauthorized-domain')) {
+        const currentHost = window.location.hostname;
+        showToast(
+          'error',
+          `Domínio não autorizado no Firebase (${currentHost}) para o projeto ${firebaseProjectId}. Recarregue a página com Ctrl+Shift+R ou adicione "${currentHost}" em Firebase Console → Authentication → Settings → Authorized domains.`,
+        );
+      } else {
+        showToast('error', message);
+      }
     } finally {
       setSigningIn(false);
     }
+  };
+
+  const handleAdminAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const isSetup = adminAuthStatus?.mode === 'setup';
+    if (!adminPassword) {
+      showToast('error', 'Digite a senha de administrador.');
+      return;
+    }
+    if (isSetup) {
+      if (adminPassword.length < 8) {
+        showToast('error', 'A senha de administrador deve ter pelo menos 8 caracteres.');
+        return;
+      }
+      if (adminPassword !== adminPasswordConfirm) {
+        showToast('error', 'A confirmação da senha não confere.');
+        return;
+      }
+    }
+    setAdminSubmitting(true);
+    try {
+      const endpoint = isSetup ? '/api/admin/auth/setup' : '/api/admin/auth/login';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: adminPassword }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        token?: string;
+        user?: SessionUser;
+        error?: string;
+      };
+      if (!res.ok || !data.token || !data.user) {
+        throw new Error(data.error || 'Não foi possível entrar como administrador.');
+      }
+
+      setAdminSessionToken(data.token);
+      setAuthMode('admin');
+      setUser(data.user);
+      setAdminPassword('');
+      setAdminPasswordConfirm('');
+      setLoadingWorkspace(true);
+      try {
+        await refreshServerState();
+        attachEventStream(data.user.uid, data.token, false);
+        showToast(
+          'success',
+          isSetup
+            ? 'Senha de administrador definida e sessão iniciada.'
+            : 'Acesso administrativo liberado.',
+        );
+      } finally {
+        setLoadingWorkspace(false);
+      }
+      void loadAdminAuthStatus();
+    } catch (err) {
+      showToast(
+        'error',
+        err instanceof Error ? err.message : 'Erro ao autenticar como administrador.',
+      );
+      void loadAdminAuthStatus();
+    } finally {
+      setAdminSubmitting(false);
+    }
+  };
+
+  const handleLogOut = async () => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+    if (authMode === 'admin') {
+      const token = getAdminSessionToken();
+      if (token) {
+        await fetch('/api/admin/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => undefined);
+      }
+      setAdminSessionToken(null);
+      setAuthMode('none');
+      setUser(null);
+      setBundle(null);
+      setDiagnostics([]);
+      setToast(null);
+      void loadAdminAuthStatus();
+      return;
+    }
+    await logOut();
   };
 
   const handleRunEngine = async () => {
@@ -280,17 +462,19 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Falha ao rodar motor de decisão.');
 
-      if (data.run) await persistDecisionRun(user.uid, data.run);
-      if (Array.isArray(data.decisions)) {
-        for (const d of data.decisions as ProductDecision[]) {
-          await persistDecisionCreate(user.uid, d);
+      await syncFirestore(async () => {
+        if (data.run) await persistDecisionRun(user.uid, data.run);
+        if (Array.isArray(data.decisions)) {
+          for (const d of data.decisions as ProductDecision[]) {
+            await persistDecisionCreate(user.uid, d);
+          }
         }
-      }
-      if (Array.isArray(data.auditLogs)) {
-        for (const log of data.auditLogs as DecisionAuditLog[]) {
-          await persistAuditLog(user.uid, log);
+        if (Array.isArray(data.auditLogs)) {
+          for (const log of data.auditLogs as DecisionAuditLog[]) {
+            await persistAuditLog(user.uid, log);
+          }
         }
-      }
+      });
       await refreshServerState();
       showToast(
         'success',
@@ -311,24 +495,26 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Falha ao carregar cenários de validação.');
 
-      for (const p of (data.addedProducts ?? []) as Product[]) {
-        await persistProductCreate(user.uid, p);
-      }
-      for (const cp of (data.addedCosts ?? []) as CostProfile[]) {
-        await persistCostProfileCreate(user.uid, cp);
-      }
-      for (const dm of (data.addedMetrics ?? []) as DailyMetric[]) {
-        await persistDailyMetric(user.uid, dm);
-      }
-      if (data.addedDecision) {
-        await persistDecisionCreate(user.uid, data.addedDecision as ProductDecision);
-      }
-      if (data.addedExecution) {
-        await persistExecutionCreate(user.uid, data.addedExecution as DecisionExecution);
-      }
-      if (data.addedAuditLog) {
-        await persistAuditLog(user.uid, data.addedAuditLog as DecisionAuditLog);
-      }
+      await syncFirestore(async () => {
+        for (const p of (data.addedProducts ?? []) as Product[]) {
+          await persistProductCreate(user.uid, p);
+        }
+        for (const cp of (data.addedCosts ?? []) as CostProfile[]) {
+          await persistCostProfileCreate(user.uid, cp);
+        }
+        for (const dm of (data.addedMetrics ?? []) as DailyMetric[]) {
+          await persistDailyMetric(user.uid, dm);
+        }
+        if (data.addedDecision) {
+          await persistDecisionCreate(user.uid, data.addedDecision as ProductDecision);
+        }
+        if (data.addedExecution) {
+          await persistExecutionCreate(user.uid, data.addedExecution as DecisionExecution);
+        }
+        if (data.addedAuditLog) {
+          await persistAuditLog(user.uid, data.addedAuditLog as DecisionAuditLog);
+        }
+      });
 
       await refreshServerState();
       const addedCount = (data.addedProducts ?? []).length;
@@ -355,7 +541,7 @@ function AppShell() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao alterar fase operacional.');
-      await persistProfileUpdate(user.uid, { rolloutPhase: phase });
+      await syncFirestore(() => persistProfileUpdate(user.uid, { rolloutPhase: phase }));
       await refreshServerState();
       showToast('info', 'Fase operacional atualizada.');
     } catch (err) {
@@ -375,10 +561,12 @@ function AppShell() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao acionar Kill Switch.');
-      await persistProfileUpdate(user.uid, { killSwitchActive: active });
-      for (const p of (data.revertedProducts ?? []) as Product[]) {
-        await persistProductUpdate(user.uid, p.id, { autonomyMode: p.autonomyMode });
-      }
+      await syncFirestore(async () => {
+        await persistProfileUpdate(user.uid, { killSwitchActive: active });
+        for (const p of (data.revertedProducts ?? []) as Product[]) {
+          await persistProductUpdate(user.uid, p.id, { autonomyMode: p.autonomyMode });
+        }
+      });
       await refreshServerState();
       showToast(
         active ? 'error' : 'success',
@@ -429,16 +617,18 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) {
         if (data.auditLog) {
-          await persistAuditLog(user.uid, data.auditLog as DecisionAuditLog);
+          await syncFirestore(() => persistAuditLog(user.uid, data.auditLog as DecisionAuditLog));
           await refreshServerState();
         }
         const reasonStr = Array.isArray(data.reasons) ? ` (${data.reasons.join(', ')})` : '';
         throw new Error(data.message || `${data.error || 'Aprovação bloqueada'}${reasonStr}`);
       }
 
-      if (data.decision) await persistDecisionApproval(user.uid, data.decision as ProductDecision);
-      if (data.execution) await persistExecutionCreate(user.uid, data.execution as DecisionExecution);
-      if (data.auditLog) await persistAuditLog(user.uid, data.auditLog as DecisionAuditLog);
+      await syncFirestore(async () => {
+        if (data.decision) await persistDecisionApproval(user.uid, data.decision as ProductDecision);
+        if (data.execution) await persistExecutionCreate(user.uid, data.execution as DecisionExecution);
+        if (data.auditLog) await persistAuditLog(user.uid, data.auditLog as DecisionAuditLog);
+      });
 
       await refreshServerState();
       showToast(
@@ -468,8 +658,10 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao rejeitar decisão.');
 
-      if (data.decision) await persistDecisionRejection(user.uid, data.decision as ProductDecision);
-      if (data.auditLog) await persistAuditLog(user.uid, data.auditLog as DecisionAuditLog);
+      await syncFirestore(async () => {
+        if (data.decision) await persistDecisionRejection(user.uid, data.decision as ProductDecision);
+        if (data.auditLog) await persistAuditLog(user.uid, data.auditLog as DecisionAuditLog);
+      });
       await refreshServerState();
       showToast('info', 'Decisão rejeitada com motivo salvo na auditoria.');
     } catch (err) {
@@ -490,12 +682,14 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao reverter execução.');
 
-      if (data.execution) await persistExecutionUpdate(user.uid, data.execution as DecisionExecution);
-      if (Array.isArray(data.auditLogs)) {
-        for (const log of data.auditLogs as DecisionAuditLog[]) {
-          await persistAuditLog(user.uid, log);
+      await syncFirestore(async () => {
+        if (data.execution) await persistExecutionUpdate(user.uid, data.execution as DecisionExecution);
+        if (Array.isArray(data.auditLogs)) {
+          for (const log of data.auditLogs as DecisionAuditLog[]) {
+            await persistAuditLog(user.uid, log);
+          }
         }
-      }
+      });
       await refreshServerState();
       showToast('info', 'Rollback registrado com restauração dos parâmetros anteriores.');
     } catch (err) {
@@ -520,7 +714,9 @@ function AppShell() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || data.error || 'Erro ao criar produto.');
-      if (data.product) await persistProductCreate(user.uid, data.product as Product);
+      if (data.product) {
+        await syncFirestore(() => persistProductCreate(user.uid, data.product as Product));
+      }
       await refreshServerState();
       showToast('success', `SKU ${input.externalSkuId} adicionado ao monitoramento.`);
     } catch (err) {
@@ -543,7 +739,7 @@ function AppShell() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || data.error || 'Erro ao atualizar produto.');
-      await persistProductUpdate(user.uid, productId, patch);
+      await syncFirestore(() => persistProductUpdate(user.uid, productId, patch));
       await refreshServerState();
       showToast('success', 'Parâmetros do produto atualizados.');
     } catch (err) {
@@ -574,14 +770,16 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao salvar vigência de custo.');
 
-      for (const closed of (data.closed ?? []) as CostProfile[]) {
-        if (closed.validTo) {
-          await persistCostProfileClose(user.uid, closed.id, closed.validTo);
+      await syncFirestore(async () => {
+        for (const closed of (data.closed ?? []) as CostProfile[]) {
+          if (closed.validTo) {
+            await persistCostProfileClose(user.uid, closed.id, closed.validTo);
+          }
         }
-      }
-      if (data.created) {
-        await persistCostProfileCreate(user.uid, data.created as CostProfile);
-      }
+        if (data.created) {
+          await persistCostProfileCreate(user.uid, data.created as CostProfile);
+        }
+      });
       await refreshServerState();
       showToast('success', `Nova vigência de custo salva a partir de ${input.validFrom}.`);
     } catch (err) {
@@ -602,9 +800,11 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao avaliar resultados de 7 dias.');
 
-      for (const out of (data.createdOutcomes ?? []) as DecisionOutcome[]) {
-        await persistOutcomeCreate(user.uid, out);
-      }
+      await syncFirestore(async () => {
+        for (const out of (data.createdOutcomes ?? []) as DecisionOutcome[]) {
+          await persistOutcomeCreate(user.uid, out);
+        }
+      });
       await refreshServerState();
       showToast(
         'success',
@@ -629,7 +829,7 @@ function AppShell() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao salvar nota.');
-      await persistOutcomeNotes(user.uid, outcomeId, notes);
+      await syncFirestore(() => persistOutcomeNotes(user.uid, outcomeId, notes));
       await refreshServerState();
       showToast('success', 'Nota operacional salva.');
     } catch (err) {
@@ -655,7 +855,7 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || data.error || 'Erro ao gerar plano de anúncios.');
       if (data.plan) {
-        await persistAdPlanCreate(user.uid, data.plan as AdPlan);
+        await syncFirestore(() => persistAdPlanCreate(user.uid, data.plan as AdPlan));
       }
       await refreshServerState();
       showToast('success', 'Plano de campanha gerado pelo Google AI e salvo na sua conta.');
@@ -680,7 +880,7 @@ function AppShell() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao salvar configurações da loja.');
-      await persistProfileUpdate(user.uid, patch);
+      await syncFirestore(() => persistProfileUpdate(user.uid, patch));
       await refreshServerState();
       showToast('success', 'Configurações da loja atualizadas.');
     } catch (err) {
@@ -703,7 +903,9 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao gerar token.');
       if (data.token) {
-        await persistExtensionTokenCreate(user.uid, data.token as ExtensionToken);
+        await syncFirestore(() =>
+          persistExtensionTokenCreate(user.uid, data.token as ExtensionToken),
+        );
       }
       await refreshServerState();
       showToast('success', 'Token Bearer criado com hash SHA-256. Copie o segredo agora.');
@@ -743,16 +945,18 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao rotacionar tokens da extensão.');
 
-      if (data.token) {
-        await persistExtensionTokenCreate(user.uid, data.token as ExtensionToken);
-      }
-      for (const prev of (data.updatedPreviousTokens ?? []) as ExtensionToken[]) {
-        if (prev.revokedAt) {
-          await persistExtensionTokenRevoke(user.uid, prev.id, prev.revokedAt);
-        } else if (prev.graceUntil) {
-          await persistExtensionTokenGraceUpdate(user.uid, prev.id, prev.graceUntil);
+      await syncFirestore(async () => {
+        if (data.token) {
+          await persistExtensionTokenCreate(user.uid, data.token as ExtensionToken);
         }
-      }
+        for (const prev of (data.updatedPreviousTokens ?? []) as ExtensionToken[]) {
+          if (prev.revokedAt) {
+            await persistExtensionTokenRevoke(user.uid, prev.id, prev.revokedAt);
+          } else if (prev.graceUntil) {
+            await persistExtensionTokenGraceUpdate(user.uid, prev.id, prev.graceUntil);
+          }
+        }
+      });
 
       await refreshServerState();
       showToast(
@@ -785,7 +989,9 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao revogar token.');
       if (data.token?.revokedAt) {
-        await persistExtensionTokenRevoke(user.uid, tokenId, String(data.token.revokedAt));
+        await syncFirestore(() =>
+          persistExtensionTokenRevoke(user.uid, tokenId, String(data.token.revokedAt)),
+        );
       }
       await refreshServerState();
       showToast('info', 'Token revogado com efeito imediato.');
@@ -876,12 +1082,14 @@ function AppShell() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Falha ao importar contingência CSV.');
 
-      for (const p of (data.products ?? []) as Product[]) {
-        await persistProductCreate(user.uid, p);
-      }
-      for (const m of (data.metrics ?? []) as DailyMetric[]) {
-        await persistDailyMetric(user.uid, m);
-      }
+      await syncFirestore(async () => {
+        for (const p of (data.products ?? []) as Product[]) {
+          await persistProductCreate(user.uid, p);
+        }
+        for (const m of (data.metrics ?? []) as DailyMetric[]) {
+          await persistDailyMetric(user.uid, m);
+        }
+      });
       await refreshServerState();
       showToast(
         'success',
@@ -939,12 +1147,14 @@ function AppShell() {
         } else if (payload.type === 'error') {
           throw new Error(payload.error || 'Erro retornado pelo Google AI.');
         } else if (payload.type === 'done') {
-          if (payload.userMessage) {
-            await persistChatMessageCreate(user.uid, payload.userMessage);
-          }
-          if (payload.assistantMessage) {
-            await persistChatMessageCreate(user.uid, payload.assistantMessage);
-          }
+          await syncFirestore(async () => {
+            if (payload.userMessage) {
+              await persistChatMessageCreate(user.uid, payload.userMessage);
+            }
+            if (payload.assistantMessage) {
+              await persistChatMessageCreate(user.uid, payload.assistantMessage);
+            }
+          });
           await refreshServerState();
         }
       }
@@ -983,17 +1193,91 @@ function AppShell() {
             <p>3. Calibração automática de lucro real 7 dias após cada execução.</p>
           </div>
 
+          <form onSubmit={(e) => void handleAdminAuthSubmit(e)} className="mt-6 space-y-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#0F172A]">
+              <Lock className="h-3.5 w-3.5 text-[#1D4ED8]" />
+              <span>
+                {adminAuthStatus?.mode === 'setup'
+                  ? 'Primeiro acesso — Definir senha Admin'
+                  : 'Entrar como Administrador'}
+              </span>
+            </div>
+
+            {adminAuthStatus?.mode === 'setup' && (
+              <p className="text-[11px] leading-relaxed text-[#64748B]">
+                Nenhuma senha de administrador foi definida ainda. Crie uma senha (mínimo 8
+                caracteres) para liberar o painel imediatamente.
+              </p>
+            )}
+
+            <input
+              type="password"
+              value={adminPassword}
+              onChange={(e) => setAdminPassword(e.target.value)}
+              placeholder={
+                adminAuthStatus?.mode === 'setup'
+                  ? 'Crie a senha de administrador'
+                  : 'Digite a senha de administrador'
+              }
+              autoComplete={
+                adminAuthStatus?.mode === 'setup' ? 'new-password' : 'current-password'
+              }
+              className="w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+            />
+
+            {adminAuthStatus?.mode === 'setup' && (
+              <input
+                type="password"
+                value={adminPasswordConfirm}
+                onChange={(e) => setAdminPasswordConfirm(e.target.value)}
+                placeholder="Confirme a senha de administrador"
+                autoComplete="new-password"
+                className="w-full rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+              />
+            )}
+
+            <button
+              type="submit"
+              disabled={adminSubmitting}
+              className="flex w-full items-center justify-center gap-2 rounded-md bg-[#1D4ED8] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#1E40AF] disabled:opacity-50"
+            >
+              {adminSubmitting
+                ? 'Validando...'
+                : adminAuthStatus?.mode === 'setup'
+                  ? 'Definir senha e entrar como Admin'
+                  : 'Entrar como Admin'}
+            </button>
+          </form>
+
+          <div className="my-5 flex items-center gap-3 text-[11px] uppercase tracking-wider text-[#94A3B8]">
+            <span className="h-px flex-1 bg-[#E2E8F0]" />
+            <span>ou</span>
+            <span className="h-px flex-1 bg-[#E2E8F0]" />
+          </div>
+
           <button
             type="button"
             onClick={() => void handleSignIn()}
             disabled={signingIn}
-            className="mt-6 flex w-full items-center justify-center gap-2 rounded-md bg-[#1D4ED8] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#1E40AF] disabled:opacity-50"
+            className="flex w-full items-center justify-center gap-2 rounded-md border border-[#CBD5E1] bg-white px-4 py-2.5 text-sm font-medium text-[#0F172A] transition-colors hover:bg-[#F8FAFC] disabled:opacity-50"
           >
             {signingIn ? 'Conectando...' : 'Entrar com Google'}
           </button>
 
           {toast && (
-            <p className="mt-4 text-center text-xs text-[#DC2626]">{toast.text}</p>
+            <div className="mt-4 space-y-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] p-3 text-center text-xs text-[#DC2626]">
+              <p>{toast.text}</p>
+              {toast.text.includes('Domínio não autorizado') && (
+                <a
+                  href={`https://console.firebase.google.com/project/${firebaseProjectId}/authentication/settings`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-block font-medium text-[#1D4ED8] underline hover:text-[#1E40AF]"
+                >
+                  Abrir domínios autorizados no Firebase Console
+                </a>
+              )}
+            </div>
           )}
         </div>
       </div>
@@ -1053,7 +1337,7 @@ function AppShell() {
           <p className="truncate text-[11px] text-[#64748B]">{bundle.profile.email}</p>
           <button
             type="button"
-            onClick={() => void logOut()}
+            onClick={() => void handleLogOut()}
             className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-[#64748B] hover:text-[#0F172A]"
           >
             <LogOut className="h-3.5 w-3.5" />
