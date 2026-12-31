@@ -46,6 +46,35 @@ jobs:
         working-directory: artifacts
         run: sha256sum -c validador-produtos-ai.zip.sha256
 
+      - name: Verify manifest.json host_permissions inside ZIP
+        env:
+          EXPECTED_API_BASE_URL: ${{ inputs.api_base_url || vars.EXTENSION_API_BASE_URL || 'https://ais-dev-csp2ces6gju4fdbhojbhfp-467273287057.us-west1.run.app' }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import JSZip from "jszip";
+            const expectedBase = (process.env.EXPECTED_API_BASE_URL || "").trim().replace(/\/+$/, "");
+            const expected = `${expectedBase}/*`;
+            const zip = await JSZip.loadAsync(fs.readFileSync("artifacts/validador-produtos-ai.zip"));
+            const manifestRaw = await zip.file("manifest.json")?.async("string");
+            if (!manifestRaw) {
+              console.error("missing_manifest_json_in_zip");
+              process.exit(1);
+            }
+            const manifest = JSON.parse(manifestRaw);
+            const hosts = Array.isArray(manifest.host_permissions) ? manifest.host_permissions : [];
+            if (!hosts.includes(expected)) {
+              console.error(`missing_expected_host_permission:${expected}`, hosts);
+              process.exit(1);
+            }
+            const forbidden = hosts.filter((h) => /(localhost|127\.0\.0\.1|\[::1\])/i.test(h));
+            if (forbidden.length > 0) {
+              console.error("forbidden_loopback_host_permission:", forbidden);
+              process.exit(1);
+            }
+            console.log(JSON.stringify({ verified_host_permission: expected, total_hosts: hosts.length }));
+          '
+
       - name: Upload dry-run artifacts
         uses: actions/upload-artifact@v4
         with:

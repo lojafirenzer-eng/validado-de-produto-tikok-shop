@@ -77,3 +77,33 @@ describe('validateExtensionEnv', () => {
     });
   });
 });
+
+describe('validateExtensionEnv - múltiplos IDs', () => {
+  it('normaliza para minúsculas, remove espaços e aceita lista separada por vírgula', () => {
+    const first = 'ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP';
+    const second = 'PONMLKJIHGFEDCBAPONMLKJIHGFEDCBA';
+
+    const res = validateExtensionEnv({
+      NODE_ENV: 'production',
+      ALLOW_EXTENSION_ORIGIN: 'true',
+      CHROME_EXTENSION_ID: `  ${first} ,  ${second}  `,
+    });
+
+    expect(res).toEqual({
+      allowExtensionOrigin: true,
+      chromeExtensionIds: [first.toLowerCase(), second.toLowerCase()],
+    });
+  });
+
+  it('falha se apenas um dos IDs da lista for inválido', () => {
+    const validId = 'abcdefghijklmnopabcdefghijklmnop';
+
+    expect(() =>
+      validateExtensionEnv({
+        NODE_ENV: 'staging',
+        ALLOW_EXTENSION_ORIGIN: 'true',
+        CHROME_EXTENSION_ID: `${validId}, id-invalido`,
+      }),
+    ).toThrow('invalid_chrome_extension_id_format:id-invalido');
+  });
+});

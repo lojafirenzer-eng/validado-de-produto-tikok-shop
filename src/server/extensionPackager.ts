@@ -332,10 +332,17 @@ export async function previewActiveSellerTab(rawMapping) {
 }
 `;
 
-  const filterAndFlagBatchJs = `export function sanitizeItemsForIngest(rows) {
+  const filterAndFlagBatchJs = `export const DEFAULT_MAX_BATCH_ITEMS = 100;
+
+export function sanitizeItemsForIngest(rows, options = {}) {
   const list = Array.isArray(rows) ? rows : [];
+  const rawMax = Number(options && options.maxItems);
+  const maxItems = Number.isFinite(rawMax)
+    ? Math.max(1, Math.trunc(rawMax))
+    : DEFAULT_MAX_BATCH_ITEMS;
   const items = [];
   let droppedEmptyRows = 0;
+  let truncatedCount = 0;
   let quarantinedCount = 0;
 
   for (let i = 0; i < list.length; i++) {
@@ -351,6 +358,11 @@ export async function previewActiveSellerTab(rawMapping) {
     // Descarta linhas totalmente vazias / sem identificação mínima
     if (isPlaceholderSku && isPlaceholderTitle && hasInvalidPrice) {
       droppedEmptyRows += 1;
+      continue;
+    }
+
+    if (items.length >= maxItems) {
+      truncatedCount += 1;
       continue;
     }
 
@@ -384,11 +396,90 @@ export async function previewActiveSellerTab(rawMapping) {
     });
   }
 
-  return { items, droppedEmptyRows, quarantinedCount };
+  return { items, droppedEmptyRows, truncatedCount, quarantinedCount };
+}
+`;
+
+  const chunkedSubmitJs = `import { sanitizeItemsForIngest } from './filterAndFlagBatch.js';
+
+export const DEFAULT_CHUNK_SIZE = 100;
+
+export async function submitItemsInChunks(params) {
+  const rawChunkSize = Number(params.chunkSize);
+  const chunkSize = Number.isFinite(rawChunkSize)
+    ? Math.max(1, Math.trunc(rawChunkSize))
+    : DEFAULT_CHUNK_SIZE;
+
+  // Filtra linhas vazias sem truncar antes de fatiar
+  const sanitized = sanitizeItemsForIngest(params.rows, {
+    maxItems: Number.MAX_SAFE_INTEGER,
+  });
+
+  if (sanitized.items.length === 0) {
+    return {
+      totalChunks: 0,
+      succeeded: 0,
+      queued: 0,
+      failed: 0,
+      droppedEmptyRows: sanitized.droppedEmptyRows,
+      results: [],
+    };
+  }
+
+  const chunks = [];
+  for (let i = 0; i < sanitized.items.length; i += chunkSize) {
+    chunks.push(sanitized.items.slice(i, i + chunkSize));
+  }
+
+  const baseKey = params.baseIdempotencyKey || \`ext-\${params.shopId}-\${params.metricDate}\`;
+  const results = [];
+  let succeeded = 0;
+  let queued = 0;
+  let failed = 0;
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const idempotencyKey = \`\${baseKey}-c\${idx + 1}of\${chunks.length}\`;
+    const res = await params.sendSingleChunk({
+      metricDate: params.metricDate,
+      items: chunks[idx],
+      idempotencyKey,
+      chunkIndex: idx,
+      totalChunks: chunks.length,
+    });
+
+    const isQueued = Boolean(res.queued);
+    const isOk = Boolean(res.ok) || res.status === 409;
+    if (isOk) succeeded += 1;
+    else if (isQueued) queued += 1;
+    else failed += 1;
+
+    results.push({
+      chunkIndex: idx,
+      idempotencyKey,
+      status: res.status,
+      queued: isQueued,
+      ok: isOk,
+    });
+
+    // Interrompe envio de chunks seguintes em falha de autenticação (401/403)
+    if (res.status === 401 || res.status === 403) {
+      break;
+    }
+  }
+
+  return {
+    totalChunks: chunks.length,
+    succeeded,
+    queued,
+    failed,
+    droppedEmptyRows: sanitized.droppedEmptyRows,
+    results,
+  };
 }
 `;
 
   const serviceWorkerJs = `import { syncExtensionBadge } from './badgeSync.js';
+import { submitItemsInChunks } from './chunkedSubmit.js';
 import { getColumnMapping, normalizeColumnMapping } from './columnMapper.js';
 import { sanitizeItemsForIngest } from './filterAndFlagBatch.js';
 import { previewActiveSellerTab } from './popupPreview.js';
@@ -524,6 +615,7 @@ export async function submitBatchWithQueue(params) {
 
   const batchStats = {
     dropped_empty_rows: sanitized.droppedEmptyRows,
+    truncated_count: sanitized.truncatedCount,
     quarantined_count: sanitized.quarantinedCount,
   };
 
@@ -648,7 +740,7 @@ async function captureActiveSellerTab(rawMapping) {
       };
 
       const rows = Array.from(document.querySelectorAll('table tbody tr'));
-      return rows.slice(0, 100).map((tr, idx) => {
+      return rows.slice(0, 500).map((tr, idx) => {
         const cells = Array.from(tr.querySelectorAll('td')).map((td) =>
           (td.textContent || '').trim(),
         );
@@ -694,14 +786,24 @@ async function captureActiveSellerTab(rawMapping) {
     return { ok: false, status: 422, body: { error: 'no_table_rows_detected' } };
   }
 
+  const cfg = await getConfig();
   const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-  const submitResp = await submitBatchWithQueue({
+  const chunkResp = await submitItemsInChunks({
+    shopId: cfg.shopId || 'shop',
     metricDate: yesterday,
-    items,
-    captureMethod: 'popup_one_click_capture',
+    rows: items,
+    chunkSize: 100,
+    sendSingleChunk: (chunkParams) =>
+      submitBatchWithQueue({
+        metricDate: chunkParams.metricDate,
+        items: chunkParams.items,
+        captureMethod: 'popup_one_click_capture',
+        idempotencyKey: chunkParams.idempotencyKey,
+      }),
   });
   return {
-    ...submitResp,
+    ok: chunkResp.totalChunks > 0 && chunkResp.failed === 0,
+    ...chunkResp,
     column_mapping_used: mapping,
     captured_items_preview: items.slice(0, 3),
   };
@@ -1278,9 +1380,10 @@ Arquivos incluídos:
 - columnMapper.js      (mapeamento configurável de colunas 0..15 em chrome.storage.local)
 - popupPreview.js      (prévia local dry-run dos 3 primeiros SKUs antes do envio)
 - filterAndFlagBatch.js (descarta linhas totalmente vazias e preenche field_flags.missing_fields antes do envio)
+- chunkedSubmit.js     (fatia lotes grandes em chunks com Idempotency-Key determinística e parada em 401/403)
 - badgeSync.js         (badge dinâmico da fila offline: "!" vermelho em 401/403, contagem laranja na fila)
 - cryptoAndQueue.js    (SHA-256, config em chrome.storage.local e fila offline até 100 lotes)
-- serviceWorker.js     (envio assinado v1.0.0, chrome.alarms 1h, parada em 401/403, prévia e captura)
+- serviceWorker.js     (envio assinado v1.0.0, chrome.alarms 1h, parada em 401/403, prévia e captura em chunks)
 - sellerCollector.js   (content script passivo nos domínios TikTok Shop Seller Center)
 - popup.html / popup.js (configuração local, seletor de colunas, prévia 3 SKUs, teste 202, captura e fila)
 
@@ -1302,6 +1405,7 @@ Como instalar:
   zip.file('columnMapper.js', columnMapperJs);
   zip.file('popupPreview.js', popupPreviewJs);
   zip.file('filterAndFlagBatch.js', filterAndFlagBatchJs);
+  zip.file('chunkedSubmit.js', chunkedSubmitJs);
   zip.file('badgeSync.js', badgeSyncJs);
   zip.file('serviceWorker.js', serviceWorkerJs);
   zip.file('sellerCollector.js', sellerCollectorJs);

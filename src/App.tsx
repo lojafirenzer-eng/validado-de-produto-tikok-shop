@@ -304,12 +304,14 @@ function AppShell() {
             method: 'POST',
             body: JSON.stringify(loaded),
           });
-          if (hydrateRes.status === 404) {
+          if (hydrateRes.status === 404 || hydrateRes.status >= 500) {
             setBundle(loaded);
             setDiagnostics([]);
             showToast(
-              'info',
-              'Painel carregado direto do Firestore. Este domínio está sem o servidor Express (/api/*), então IA, execução e extensão exigem publicação full-stack.',
+              hydrateRes.status === 404 ? 'info' : 'error',
+              hydrateRes.status === 404
+                ? 'Painel carregado direto do Firestore. Este domínio está sem o servidor Express (/api/*), então IA, execução e extensão exigem publicação full-stack.'
+                : `Painel carregado direto do Firestore porque a API do servidor respondeu HTTP ${hydrateRes.status}. Atualize o deploy na Vercel (com as correções de api/index.ts e variáveis de ambiente) para reativar IA e sincronização.`,
             );
             return;
           }
