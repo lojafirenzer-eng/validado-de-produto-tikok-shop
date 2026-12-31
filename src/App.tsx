@@ -303,6 +303,15 @@ function AppShell() {
             method: 'POST',
             body: JSON.stringify(loaded),
           });
+          if (hydrateRes.status === 404) {
+            setBundle(loaded);
+            setDiagnostics([]);
+            showToast(
+              'info',
+              'Painel carregado direto do Firestore. Este domínio está sem o servidor Express (/api/*), então IA, execução e extensão exigem publicação full-stack.',
+            );
+            return;
+          }
           if (!hydrateRes.ok) {
             const errBody = (await hydrateRes.json().catch(() => ({}))) as { error?: string };
             throw new Error(
@@ -447,6 +456,11 @@ function AppShell() {
         diagnostics?: OutcomeDiagnostic[];
         error?: string;
       };
+      if (res.status === 404) {
+        throw new Error(
+          'Este domínio está hospedado apenas como site estático (sem o servidor Express /api/*). Publique o app completo no AI Studio (Cloud Run) ou com o Dockerfile para usar o login Admin com senha.',
+        );
+      }
       if (!res.ok || !data.token || !data.user) {
         throw new Error(data.error || 'Não foi possível entrar como administrador.');
       }
