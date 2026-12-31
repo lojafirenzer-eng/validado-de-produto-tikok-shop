@@ -190,9 +190,6 @@ export function evaluateGuardrails(
 
   if (snapshot.refund_rate_pct > GUARDRAIL_CONFIG.maxRefundRatePct) {
     reasons.push(`HIGH_REFUND_RATE:${roundNum(snapshot.refund_rate_pct * 100, 1)}%`);
-    if (snapshot.ad_spend_total > 0) {
-      return { passed: false, reasons, forcedAction: 'pause_ads_guardrail' };
-    }
   }
 
   if (
@@ -211,6 +208,13 @@ export function evaluateGuardrails(
 
   if (hardBlock) {
     return { passed: false, reasons, forcedAction: 'block_incomplete_data' };
+  }
+
+  if (
+    snapshot.refund_rate_pct > GUARDRAIL_CONFIG.maxRefundRatePct &&
+    snapshot.ad_spend_total > 0
+  ) {
+    return { passed: false, reasons, forcedAction: 'pause_ads_guardrail' };
   }
 
   return { passed: reasons.length === 0, reasons, forcedAction: null };

@@ -13,7 +13,7 @@ on:
       api_base_url:
         description: "URL base da API para injetar no manifest.json"
         type: string
-        default: "https://ais-dev-csp2ces6gju4fdbhojbhfp-467273287057.us-west1.run.app"
+        default: "https://validado.croca.shop"
 
 permissions:
   contents: write
@@ -39,7 +39,7 @@ jobs:
 
       - name: Package MV3 ZIP + SHA-256
         env:
-          API_BASE_URL: ${{ inputs.api_base_url || vars.EXTENSION_API_BASE_URL || 'https://ais-dev-csp2ces6gju4fdbhojbhfp-467273287057.us-west1.run.app' }}
+          API_BASE_URL: ${{ inputs.api_base_url || vars.EXTENSION_API_BASE_URL || 'https://validado.croca.shop' }}
         run: node scripts/packageExtensionZip.mjs
 
       - name: Verify SHA-256 checksum
@@ -48,7 +48,7 @@ jobs:
 
       - name: Verify manifest.json host_permissions inside ZIP
         env:
-          EXPECTED_API_BASE_URL: ${{ inputs.api_base_url || vars.EXTENSION_API_BASE_URL || 'https://ais-dev-csp2ces6gju4fdbhojbhfp-467273287057.us-west1.run.app' }}
+          EXPECTED_API_BASE_URL: ${{ inputs.api_base_url || vars.EXTENSION_API_BASE_URL || 'https://validado.croca.shop' }}
         run: |
           node --input-type=module -e '
             import fs from "node:fs";

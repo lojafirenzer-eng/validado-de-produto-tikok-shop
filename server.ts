@@ -52,6 +52,15 @@ import { HMAC_ROTATION_POLICY } from './src/middleware/verifyWebhookHmac.ts';
 import { reapStuckExecutionsInStore } from './src/workers/stuckExecutionReaper.ts';
 import { makeSafeId, sha256Hex, store, timingSafeEqualHex } from './src/server/store.ts';
 import {
+  clearAdminSessionCookie,
+  issueAdminSessionCookie,
+  resolveAdminCookieConfig,
+  verifyAdminSessionFromCookieHeader,
+} from './src/auth/adminCookie.ts';
+import {
+  ADMIN_WORKSPACE_EMAIL,
+  ADMIN_WORKSPACE_NAME,
+  ADMIN_WORKSPACE_UID,
   checkAdminAuthRateLimit,
   clearAdminAuthRateLimit,
   createAdminSession,
@@ -160,7 +169,7 @@ function rateLimitMiddleware(req: RawBodyRequest, res: Response, next: NextFunct
 const IngestItemSchema = z.object({
   external_sku_id: z.string().min(1).max(128),
   product_title: z.string().min(1).max(240).optional(),
-  observed_price: z.number().nonnegative().nullable().optional(),
+  observed_price: z.number().nonnegative().max(100_000).nullable().optional(),
   orders_count: z.number().int().nonnegative().default(0),
   units_sold: z.number().int().nonnegative().default(0),
   gross_revenue: z.number().nonnegative().default(0),
@@ -262,7 +271,8 @@ const DailyReportQuerySchema = z.object({
 
 function evaluateCompleteness(item: z.infer<typeof IngestItemSchema>) {
   const missing = new Set<string>(item.field_flags.missing_fields);
-  if (item.observed_price == null) missing.add('observed_price');
+  if (/^ROW-\d+$/i.test(item.external_sku_id.trim())) missing.add('external_sku_id');
+  if (item.observed_price == null || item.observed_price <= 0) missing.add('observed_price');
   if (item.platform_fees_amount == null) missing.add('platform_fees_amount');
   if (item.affiliate_comm_amount == null) missing.add('affiliate_comm_amount');
   if (item.stock_on_hand == null) missing.add('stock_on_hand');
@@ -299,6 +309,60 @@ async function resolveOperatorIdentity(
 async function requireFirebaseAuth(req: RawBodyRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    const cookieCfg = resolveAdminCookieConfig(process.env, {
+      isSecureRequest: req.protocol === 'https',
+    });
+    const cookieSession = verifyAdminSessionFromCookieHeader(req.headers.cookie, cookieCfg);
+    if (cookieSession) {
+      const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
+      if (isMutation) {
+        const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+        const hasCustomHeader = Boolean(req.headers['x-requested-with']);
+        const originHeader = req.headers.origin;
+        const allowedHosts = new Set(
+          String(req.headers['x-forwarded-host'] || req.headers.host || '')
+            .split(',')
+            .map((h) => h.trim().toLowerCase())
+            .filter(Boolean),
+        );
+        const allowedEnvOrigins = (process.env.ALLOWED_ORIGINS ?? '')
+          .split(',')
+          .map((o) => o.trim())
+          .filter(Boolean);
+
+        if (secFetchSite === 'cross-site' && !hasCustomHeader) {
+          res.status(403).json({ error: 'csrf_origin_mismatch' });
+          return;
+        }
+        if (originHeader && !hasCustomHeader) {
+          let originHost = '';
+          try {
+            originHost = new URL(originHeader).host.toLowerCase();
+          } catch {
+            res.status(403).json({ error: 'csrf_origin_mismatch' });
+            return;
+          }
+          if (!allowedHosts.has(originHost) && !allowedEnvOrigins.includes(originHeader)) {
+            res.status(403).json({ error: 'csrf_origin_mismatch' });
+            return;
+          }
+        }
+      }
+      req.user = {
+        uid: ADMIN_WORKSPACE_UID,
+        email: ADMIN_WORKSPACE_EMAIL,
+        name: ADMIN_WORKSPACE_NAME,
+      } as unknown as DecodedIdToken;
+      req.operatorUid = ADMIN_WORKSPACE_UID;
+      req.operatorActorId = cookieSession.sub || ADMIN_WORKSPACE_EMAIL;
+      store.getOrCreateTenant(
+        ADMIN_WORKSPACE_UID,
+        ADMIN_WORKSPACE_EMAIL,
+        ADMIN_WORKSPACE_NAME,
+      );
+      next();
+      return;
+    }
     res.status(401).json({ error: 'Unauthorized: Missing token' });
     return;
   }
@@ -412,6 +476,14 @@ async function runDecisionWorkerForOwner(
   let hadPartialError = false;
 
   for (const product of targetProducts) {
+    const hasLockedDecision = bundle.decisions.some(
+      (d) =>
+        d.productId === product.id &&
+        d.referenceDate === params.runDate &&
+        (d.executionStatus === 'approved' || d.executionStatus === 'executed'),
+    );
+    if (hasLockedDecision) continue;
+
     const productMetrics = bundle.dailyMetrics
       .filter(
         (m) =>
@@ -806,17 +878,22 @@ export function createApiApp(): express.Express {
     }
     clearAdminAuthRateLimit(clientIp);
     const session = createAdminSession();
+    const cookieCfg = resolveAdminCookieConfig(process.env, {
+      isSecureRequest: req.protocol === 'https',
+    });
+    const { cookieHeader } = issueAdminSessionCookie('admin', cookieCfg);
     const bundle = store.getOrCreateTenant(
       session.user.uid,
       session.user.email,
       session.user.displayName,
     );
     const diagnostics = computeOutcomeDiagnostics(bundle.decisions, bundle.outcomes);
+    res.setHeader('Set-Cookie', cookieHeader);
     res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({ ...session, bundle, diagnostics });
   });
 
-  app.post('/api/admin/auth/login', async (req: Request, res: Response) => {
+  const handleAdminLogin = async (req: Request, res: Response) => {
     const clientIp = req.ip ?? req.socket.remoteAddress ?? 'unknown';
     const rl = checkAdminAuthRateLimit(clientIp);
     if (!rl.allowed) {
@@ -848,21 +925,33 @@ export function createApiApp(): express.Express {
     }
     clearAdminAuthRateLimit(clientIp);
     const session = createAdminSession();
+    const cookieCfg = resolveAdminCookieConfig(process.env, {
+      isSecureRequest: req.protocol === 'https',
+    });
+    const { cookieHeader } = issueAdminSessionCookie('admin', cookieCfg);
     const bundle = store.getOrCreateTenant(
       session.user.uid,
       session.user.email,
       session.user.displayName,
     );
     const diagnostics = computeOutcomeDiagnostics(bundle.decisions, bundle.outcomes);
+    res.setHeader('Set-Cookie', cookieHeader);
     res.setHeader('Cache-Control', 'no-store');
     res.status(200).json({ ...session, bundle, diagnostics });
-  });
+  };
+
+  app.post('/api/admin/auth/login', handleAdminLogin);
+  app.post('/api/auth/login', handleAdminLogin);
 
   app.post('/api/admin/auth/logout', (req: Request, res: Response) => {
     const authHeader = req.headers.authorization;
     if (authHeader?.startsWith('Bearer ')) {
       revokeAdminSessionToken(authHeader.slice('Bearer '.length).trim());
     }
+    const cookieCfg = resolveAdminCookieConfig(process.env, {
+      isSecureRequest: req.protocol === 'https',
+    });
+    res.setHeader('Set-Cookie', clearAdminSessionCookie(cookieCfg.isProduction));
     res.status(200).json({ ok: true });
   });
 
@@ -3035,6 +3124,14 @@ export function createApiApp(): express.Express {
       addedExecution,
       addedAuditLog,
     });
+  });
+
+  // JSON 404 explícito para rotas /api/* e /v1/* inexistentes (evita cair em HTML/index.html)
+  app.use('/api', (req: Request, res: Response) => {
+    res.status(404).json({ error: 'api_route_not_found', path: req.originalUrl });
+  });
+  app.use('/v1', (req: Request, res: Response) => {
+    res.status(404).json({ error: 'v1_route_not_found', path: req.originalUrl });
   });
 
   return app;

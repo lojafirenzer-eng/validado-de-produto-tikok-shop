@@ -35,6 +35,8 @@ describe('extensionPackager MV3 v0.5.0', () => {
       'manifest.json',
       'cryptoAndQueue.js',
       'columnMapper.js',
+      'sellerDomExtractor.js',
+      'sellerTableParser.js',
       'popupPreview.js',
       'filterAndFlagBatch.js',
       'chunkedSubmit.js',
@@ -53,7 +55,12 @@ describe('extensionPackager MV3 v0.5.0', () => {
     expect(popupHtml).toContain('id="previewBtn"');
     expect(popupHtml).toContain('id="previewBox"');
     expect(popupHtml).toContain('id="previewList"');
+    expect(popupHtml).toContain('id="clearQueueBtn"');
+    expect(popupHtml).toContain('id="csvFallbackBox"');
+    expect(popupHtml).toContain('id="openCsvFallbackBtn"');
     expect(popupHtml).toMatch(/id="captureBtn"[^>]*disabled/);
+    const previewContent = await zip.file('popupPreview.js')!.async('string');
+    expect(previewContent).toContain('scripting_blocked_use_csv');
 
     const manifest = JSON.parse(await zip.file('manifest.json')!.async('string')) as {
       manifest_version: number;
@@ -77,6 +84,8 @@ describe('extensionPackager MV3 v0.5.0', () => {
       for (const file of [
         'cryptoAndQueue.js',
         'columnMapper.js',
+        'sellerDomExtractor.js',
+        'sellerTableParser.js',
         'popupPreview.js',
         'filterAndFlagBatch.js',
         'chunkedSubmit.js',
@@ -130,6 +139,11 @@ describe('extensionPackager MV3 v0.5.0', () => {
       fs.writeFileSync(
         path.join(tmpDir, 'columnMapper.js'),
         await zip.file('columnMapper.js')!.async('string'),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'sellerTableParser.js'),
+        await zip.file('sellerTableParser.js')!.async('string'),
         'utf8',
       );
       const previewPath = path.join(tmpDir, 'popupPreview.js');

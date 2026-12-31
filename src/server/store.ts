@@ -480,6 +480,7 @@ export class OperationalStore {
 
   recordRun(uid: string, run: DecisionRun) {
     const bundle = this.tenants.get(uid)!;
+    bundle.decisionRuns = bundle.decisionRuns.filter((r) => r.runDate !== run.runDate);
     bundle.decisionRuns.unshift(run);
   }
 

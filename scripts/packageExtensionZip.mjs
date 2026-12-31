@@ -7,8 +7,7 @@ import {
   EXTENSION_BUILD_VERSION,
 } from '../src/server/extensionPackager.ts';
 
-const DEFAULT_API_BASE_URL =
-  'https://ais-dev-csp2ces6gju4fdbhojbhfp-467273287057.us-west1.run.app';
+const DEFAULT_API_BASE_URL = 'https://validado.croca.shop';
 
 function validateAndNormalizeApiBaseUrl(rawUrl) {
   const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');

@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 
-export const EXTENSION_BUILD_VERSION = '0.5.0';
+export const EXTENSION_BUILD_VERSION = '0.6.0';
+export const DEFAULT_API_BASE_URL = 'https://validado.croca.shop';
 
 export interface ChromeExtensionZipParams {
   apiBaseUrl: string;
@@ -9,6 +10,11 @@ export interface ChromeExtensionZipParams {
   currency: string;
   timezone: string;
 }
+
+const TRANSITION_API_ORIGINS = [
+  'https://validado.croca.shop/*',
+  'https://ais-dev-csp2ces6gju4fdbhojbhfp-467273287057.us-west1.run.app/*',
+];
 
 const DEFAULT_SELLER_ORIGINS = [
   'https://seller-br.tiktok.com/*',
@@ -30,7 +36,7 @@ function sanitizeOriginBase(rawUrl: string): string {
   } catch {
     // Fallback below
   }
-  return 'https://ais-dev-o37gccq3a5twwkzjn7lrdp-625208092156.us-west1.run.app';
+  return DEFAULT_API_BASE_URL;
 }
 
 function buildExtensionZipObject(params: ChromeExtensionZipParams): JSZip {
@@ -42,7 +48,7 @@ function buildExtensionZipObject(params: ChromeExtensionZipParams): JSZip {
   const safeTimezone = params.timezone || 'America/Sao_Paulo';
 
   const hostPermissions = Array.from(
-    new Set([apiOriginPattern, ...DEFAULT_SELLER_ORIGINS]),
+    new Set([apiOriginPattern, ...TRANSITION_API_ORIGINS, ...DEFAULT_SELLER_ORIGINS]),
   );
 
   const manifest = {
@@ -175,6 +181,10 @@ export async function removeFromQueue(idempotencyKey) {
   });
 }
 
+export async function clearQueue() {
+  await chrome.storage.local.set({ ingest_queue: [] });
+}
+
 export function classifyHttpStatus(status) {
   if (status === 202 || status === 200) return 'accepted';
   if (status === 409) return 'conflict_stop';
@@ -248,29 +258,150 @@ export async function syncExtensionBadge() {
 }
 `;
 
+  const sellerDomExtractorJs = `export function extractRawSellerGridRows(doc = document) {
+  const tableRows = Array.from(doc.querySelectorAll('table tbody tr'));
+  if (tableRows.length > 0) {
+    return tableRows.slice(0, 500).map((tr) =>
+      Array.from(tr.querySelectorAll('td, th')).map((cell) =>
+        String(cell.innerText != null ? cell.innerText : (cell.textContent || ''))
+          .replace(/\\s+/g, ' ')
+          .trim(),
+      ),
+    );
+  }
+
+  const gridRows = Array.from(
+    doc.querySelectorAll('[role="grid"] [role="row"], [data-testid*="table"] [role="row"]'),
+  );
+  if (gridRows.length > 0) {
+    return gridRows
+      .filter((row) => row.querySelectorAll('[role="gridcell"], [role="cell"]').length > 0)
+      .slice(0, 500)
+      .map((row) =>
+        Array.from(row.querySelectorAll('[role="gridcell"], [role="cell"]')).map((cell) =>
+          String(cell.innerText != null ? cell.innerText : (cell.textContent || ''))
+            .replace(/\\s+/g, ' ')
+            .trim(),
+        ),
+      );
+  }
+
+  return [];
+}
+`;
+
+  const sellerTableParserJs = `const GROUP_ROW_PATTERN = /(skus?\\s*expandir|\\bexpandir\\b|expandir$|\\d+\\s*skus?(?:expandir|\\b)|\\b(?:ver mais|total|subtotal|média|media)\\b)/i;
+const SKU_TOKEN_PATTERN = /\\b[A-Z]{2,6}[-_][A-Z0-9_-]{2,}\\b/;
+
+export function parseBrlNumber(raw) {
+  if (raw == null) return null;
+  const cleaned = String(raw)
+    .replace(/R\\$|US\\$|\\$/gi, '')
+    .replace(/\\u00a0/g, ' ')
+    .trim();
+  if (!cleaned || /[a-z]{3,}/i.test(cleaned)) return null;
+
+  const normalized =
+    cleaned.includes(',') && cleaned.includes('.')
+      ? cleaned.replace(/\\./g, '').replace(',', '.')
+      : cleaned.includes(',')
+        ? cleaned.replace(',', '.')
+        : cleaned;
+
+  const num = Number(normalized.replace(/[^\\d.-]/g, ''));
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}
+
+export function extractSellerTableRows(rowsText, mapping, maxPriceBrl = 100000) {
+  const list = Array.isArray(rowsText) ? rowsText : [];
+  const output = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const tds = (Array.isArray(list[i]) ? list[i] : []).map((c) =>
+      String(c || '').replace(/\\s+/g, ' ').trim(),
+    );
+    const joined = tds.join(' ');
+
+    // Ignora linhas de resumo, agrupamento ("24 SKUsExpandir") ou vazias
+    if (!joined || (GROUP_ROW_PATTERN.test(joined) && !SKU_TOKEN_PATTERN.test(joined))) {
+      continue;
+    }
+
+    const mappedSku = tds[mapping.skuCol] || '';
+    const skuMatch = mappedSku.match(SKU_TOKEN_PATTERN) || joined.match(SKU_TOKEN_PATTERN);
+    const sku = (skuMatch ? skuMatch[0] : mappedSku).trim();
+
+    const rawTitle = (tds[mapping.titleCol] || '').replace(/expandir$/i, '').trim();
+    const parsedPrice = parseBrlNumber(tds[mapping.priceCol]);
+    const validPrice =
+      parsedPrice != null && parsedPrice > 0 && parsedPrice <= maxPriceBrl ? parsedPrice : 0;
+
+    const orders = Math.round(parseBrlNumber(tds[mapping.ordersCol]) ?? 0);
+    const units = Math.round(parseBrlNumber(tds[mapping.unitsCol]) ?? 0);
+    const rawRev = parseBrlNumber(tds[mapping.revenueCol]);
+    const revenue = rawRev != null && rawRev <= maxPriceBrl * 500 ? rawRev : 0;
+    const stock = parseBrlNumber(tds[mapping.stockCol]);
+
+    const issues = [];
+    if (!sku || /^row-\\d+$/i.test(sku)) issues.push('missing_sku');
+    if (!rawTitle || /^produto \\d+$/i.test(rawTitle)) issues.push('missing_title');
+    if (validPrice <= 0) issues.push('missing_price');
+    if (parsedPrice != null && parsedPrice > maxPriceBrl) issues.push('price_out_of_range');
+
+    // Descarta apenas linhas completamente vazias (preserva price_out_of_range para alerta visual)
+    if (
+      issues.includes('missing_sku') &&
+      issues.includes('missing_title') &&
+      validPrice <= 0 &&
+      !issues.includes('price_out_of_range')
+    ) {
+      continue;
+    }
+
+    output.push({
+      external_sku_id: sku || \`ROW-\${i + 1}\`,
+      product_title: rawTitle || \`Produto \${i + 1}\`,
+      observed_price: validPrice,
+      orders_count: orders,
+      units_sold: units,
+      gross_revenue: revenue,
+      platform_fees_amount: 0,
+      affiliate_comm_amount: 0,
+      stock_on_hand: stock == null ? null : Math.round(stock),
+      issues,
+    });
+  }
+
+  return output;
+}
+`;
+
   const popupPreviewJs = `import { getColumnMapping, normalizeColumnMapping } from './columnMapper.js';
+import { extractSellerTableRows } from './sellerTableParser.js';
 
 const SELLER_URL_RE =
   /^https:\\/\\/(seller-br\\.tiktok\\.com|seller\\.tiktokglobalshop\\.com|seller-us\\.tiktok\\.com)\\//;
 
 export function flagPreviewRows(rows) {
   return rows.map((row, idx) => {
-    const issues = [];
+    const existingIssues = Array.isArray(row && row.issues) ? row.issues : [];
+    const issueSet = new Set(existingIssues);
     const sku = String(row && row.external_sku_id != null ? row.external_sku_id : '').trim();
     const title = String(row && row.product_title != null ? row.product_title : '').trim();
     const priceNum = Number(row && row.observed_price);
 
-    if (!sku || /^ROW-\\d+$/i.test(sku)) issues.push('missing_sku');
-    if (!title || /^Produto \\d+$/i.test(title)) issues.push('missing_title');
+    if (!sku || /^ROW-\\d+$/i.test(sku)) issueSet.add('missing_sku');
+    if (!title || /^Produto \\d+$/i.test(title)) issueSet.add('missing_title');
     if (!Number.isFinite(priceNum) || priceNum <= 0) {
-      issues.push('missing_price');
+      issueSet.add('missing_price');
     }
 
     return {
       external_sku_id: sku || \`ROW-\${idx + 1}\`,
       product_title: title || \`Produto \${idx + 1}\`,
       observed_price: Number.isFinite(priceNum) && priceNum >= 0 ? priceNum : 0,
-      issues,
+      issues: Array.from(issueSet),
     };
   });
 }
@@ -288,47 +419,93 @@ export async function previewActiveSellerTab(rawMapping) {
     ? normalizeColumnMapping(rawMapping)
     : await getColumnMapping();
 
-  const res = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    args: [mapping.skuCol, mapping.titleCol, mapping.priceCol],
-    func: (sIdx, tIdx, pIdx) => {
-      const parsePrice = (raw) => {
-        const cleaned = String(raw || '').replace(/[^\\d,.-]/g, '');
-        if (!cleaned) return 0;
-        const normalized =
-          cleaned.includes(',') && cleaned.includes('.')
-            ? cleaned.replace(/\\./g, '').replace(',', '.')
-            : cleaned.replace(',', '.');
-        const val = Number(normalized);
-        return Number.isFinite(val) && val >= 0 ? val : 0;
-      };
-
-      const rows = Array.from(document.querySelectorAll('table tbody tr')).slice(0, 3);
-      return rows.map((tr, i) => {
-        const tds = Array.from(tr.querySelectorAll('td')).map((td) =>
-          (td.textContent || '').trim(),
-        );
-        const skuCell = tds[sIdx] || '';
-        const skuMatch = skuCell.match(/\\b[A-Z0-9][A-Z0-9_-]{2,}\\b/i);
-        return {
-          external_sku_id: skuMatch ? skuMatch[0].slice(0, 128) : (skuCell || \`ROW-\${i + 1}\`),
-          product_title: (tds[tIdx] || \`Produto \${i + 1}\`).slice(0, 240),
-          observed_price: parsePrice(tds[pIdx] || '0'),
-        };
-      });
-    },
-  });
-
-  const rawRows = res && res[0] && Array.isArray(res[0].result) ? res[0].result : [];
-  if (rawRows.length === 0) {
-    return { ok: false, error: 'no_table_rows_detected', rows: [] };
+  let res;
+  try {
+    res = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const tableRows = Array.from(document.querySelectorAll('table tbody tr'));
+        if (tableRows.length > 0) {
+          return {
+            sourceKind: 'table',
+            rowsText: tableRows.slice(0, 25).map((tr) =>
+              Array.from(tr.querySelectorAll('td, th')).map((cell) =>
+                String(cell.innerText != null ? cell.innerText : (cell.textContent || ''))
+                  .replace(/\\s+/g, ' ')
+                  .trim(),
+              ),
+            ),
+          };
+        }
+        const gridRows = Array.from(
+          document.querySelectorAll('[role="grid"] [role="row"], [data-testid*="table"] [role="row"]'),
+        ).filter((row) => row.querySelectorAll('[role="gridcell"], [role="cell"]').length > 0);
+        if (gridRows.length > 0) {
+          return {
+            sourceKind: 'role_grid',
+            rowsText: gridRows.slice(0, 25).map((row) =>
+              Array.from(row.querySelectorAll('[role="gridcell"], [role="cell"]')).map((cell) =>
+                String(cell.innerText != null ? cell.innerText : (cell.textContent || ''))
+                  .replace(/\\s+/g, ' ')
+                  .trim(),
+              ),
+            ),
+          };
+        }
+        return { sourceKind: 'none', rowsText: [] };
+      },
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'scripting_blocked_use_csv',
+      detail: err instanceof Error ? err.message : 'frame_or_permission_blocked',
+      hint: 'A página ou iframe bloqueou a leitura direta do DOM. Exporte o CSV no Seller Center e importe pelo painel.',
+      rows: [],
+    };
   }
-  const rows = flagPreviewRows(rawRows);
+
+  const payload = res && res[0] && res[0].result ? res[0].result : { sourceKind: 'none', rowsText: [] };
+  if (!Array.isArray(payload.rowsText) || payload.rowsText.length === 0) {
+    return {
+      ok: false,
+      error: 'no_table_rows_detected',
+      hint: 'Se a página usar lista virtualizada sem <table> ou role="grid", utilize o importador CSV no painel.',
+      rows: [],
+    };
+  }
+
+  const parsed = extractSellerTableRows(payload.rowsText, mapping).slice(0, 3);
+  if (parsed.length === 0) {
+    return {
+      ok: false,
+      error: 'no_valid_product_rows_detected',
+      sourceKind: payload.sourceKind,
+      hint: 'Somente linhas de agrupamento/resumo (ex.: Expandir) foram encontradas. Role até a tabela de produtos ou use CSV.',
+      rows: [],
+    };
+  }
+
+  const rows = flagPreviewRows(parsed);
   const allMissingPriceOrTitle = rows.every(
     (row) => row.issues.includes('missing_price') || row.issues.includes('missing_title'),
   );
+  const allRowsBroken = rows.every(
+    (row) =>
+      row.issues.includes('missing_sku') ||
+      row.issues.includes('missing_price') ||
+      row.issues.includes('price_out_of_range'),
+  );
   const hasIssues = rows.some((row) => row.issues.length > 0);
-  return { ok: true, column_mapping_used: mapping, rows, hasIssues, allMissingPriceOrTitle };
+  return {
+    ok: true,
+    sourceKind: payload.sourceKind,
+    column_mapping_used: mapping,
+    rows,
+    hasIssues,
+    allRowsBroken,
+    allMissingPriceOrTitle,
+  };
 }
 `;
 
@@ -483,8 +660,10 @@ import { submitItemsInChunks } from './chunkedSubmit.js';
 import { getColumnMapping, normalizeColumnMapping } from './columnMapper.js';
 import { sanitizeItemsForIngest } from './filterAndFlagBatch.js';
 import { previewActiveSellerTab } from './popupPreview.js';
+import { extractSellerTableRows } from './sellerTableParser.js';
 import {
   classifyHttpStatus,
+  clearQueue,
   enqueueBatch,
   getConfig,
   getQueue,
@@ -718,72 +897,96 @@ async function captureActiveSellerTab(rawMapping) {
     ? normalizeColumnMapping(rawMapping)
     : await getColumnMapping();
 
-  const extracted = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    args: [mapping],
-    func: (cols) => {
-      const parseCurrency = (raw) => {
-        const cleaned = String(raw || '').replace(/[^\\d,.-]/g, '');
-        if (!cleaned) return 0;
-        const normalized =
-          cleaned.includes(',') && cleaned.includes('.')
-            ? cleaned.replace(/\\./g, '').replace(',', '.')
-            : cleaned.replace(',', '.');
-        const val = Number(normalized);
-        return Number.isFinite(val) && val >= 0 ? val : 0;
-      };
-
-      const parseIntCount = (raw) => {
-        const digits = String(raw || '').replace(/[^\\d]/g, '');
-        const val = digits ? Number(digits) : 0;
-        return Number.isFinite(val) && val >= 0 ? Math.trunc(val) : 0;
-      };
-
-      const rows = Array.from(document.querySelectorAll('table tbody tr'));
-      return rows.slice(0, 500).map((tr, idx) => {
-        const cells = Array.from(tr.querySelectorAll('td')).map((td) =>
-          (td.textContent || '').trim(),
+  let extracted;
+  try {
+    extracted = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const tableRows = Array.from(document.querySelectorAll('table tbody tr'));
+        if (tableRows.length > 0) {
+          return tableRows.slice(0, 500).map((tr) =>
+            Array.from(tr.querySelectorAll('td, th')).map((cell) =>
+              String(cell.innerText != null ? cell.innerText : (cell.textContent || ''))
+                .replace(/\\s+/g, ' ')
+                .trim(),
+            ),
+          );
+        }
+        const gridRows = Array.from(
+          document.querySelectorAll('[role="grid"] [role="row"], [data-testid*="table"] [role="row"]'),
+        ).filter((row) => row.querySelectorAll('[role="gridcell"], [role="cell"]').length > 0);
+        return gridRows.slice(0, 500).map((row) =>
+          Array.from(row.querySelectorAll('[role="gridcell"], [role="cell"]')).map((cell) =>
+            String(cell.innerText != null ? cell.innerText : (cell.textContent || ''))
+              .replace(/\\s+/g, ' ')
+              .trim(),
+          ),
         );
-        const skuCell = cells[cols.skuCol] || '';
-        const skuMatch = skuCell.match(/\\b[A-Z0-9][A-Z0-9_-]{2,}\\b/i);
-        const titleCell = cells[cols.titleCol] || '';
-        const priceCell = cells[cols.priceCol] || '';
-        const ordersCell = cells[cols.ordersCol] || '';
-        const unitsCell = cells[cols.unitsCol] || '';
-        const revenueCell = cells[cols.revenueCol] || '';
-        const stockCell = cells[cols.stockCol] || '';
+      },
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      status: 422,
+      body: {
+        error: 'scripting_blocked_use_csv',
+        detail: err instanceof Error ? err.message : 'frame_or_permission_blocked',
+        hint: 'A página ou iframe bloqueou a leitura direta do DOM. Exporte o CSV no Seller Center e importe pelo painel.',
+      },
+    };
+  }
 
-        const missingFields = ['platform_fees_amount', 'affiliate_comm_amount'];
-        if (!priceCell) missingFields.push('observed_price');
-        if (!ordersCell) missingFields.push('orders_count');
-        if (!unitsCell) missingFields.push('units_sold');
-        if (!revenueCell) missingFields.push('gross_revenue');
-        if (!stockCell) missingFields.push('stock_on_hand');
-
-        return {
-          external_sku_id: skuMatch ? skuMatch[0].slice(0, 128) : \`ROW-\${idx + 1}\`,
-          product_title: (titleCell || \`Produto \${idx + 1}\`).slice(0, 240),
-          observed_price: parseCurrency(priceCell),
-          orders_count: parseIntCount(ordersCell),
-          units_sold: parseIntCount(unitsCell),
-          gross_revenue: parseCurrency(revenueCell),
-          platform_fees_amount: 0,
-          affiliate_comm_amount: 0,
-          stock_on_hand: parseIntCount(stockCell),
-          field_flags: {
-            missing_fields: missingFields,
-            estimated_fields: [],
-          },
-        };
-      });
-    },
-  });
-
-  const items = extracted && extracted[0] && Array.isArray(extracted[0].result)
+  const rowsText = extracted && extracted[0] && Array.isArray(extracted[0].result)
     ? extracted[0].result
     : [];
+  if (rowsText.length === 0) {
+    return {
+      ok: false,
+      status: 422,
+      body: {
+        error: 'no_table_rows_detected',
+        hint: 'Use o importador CSV no painel se o Seller Center estiver usando lista virtualizada.',
+      },
+    };
+  }
+
+  const parsedRows = extractSellerTableRows(rowsText, mapping);
+  const items = parsedRows
+    .filter(
+      (row) =>
+        !row.issues.includes('price_out_of_range') &&
+        !(row.issues.includes('missing_sku') && row.observed_price <= 0),
+    )
+    .map((row) => {
+      const missingFields = ['platform_fees_amount', 'affiliate_comm_amount'];
+      if (row.issues.includes('missing_price')) missingFields.push('observed_price');
+      if (row.stock_on_hand == null) missingFields.push('stock_on_hand');
+      return {
+        external_sku_id: row.external_sku_id.slice(0, 128),
+        product_title: row.product_title.slice(0, 240),
+        observed_price: row.observed_price,
+        orders_count: row.orders_count,
+        units_sold: row.units_sold,
+        gross_revenue: row.gross_revenue,
+        platform_fees_amount: 0,
+        affiliate_comm_amount: 0,
+        stock_on_hand: row.stock_on_hand,
+        field_flags: {
+          missing_fields: missingFields,
+          estimated_fields: [],
+        },
+      };
+    });
+
   if (items.length === 0) {
-    return { ok: false, status: 422, body: { error: 'no_table_rows_detected' } };
+    return {
+      ok: false,
+      status: 422,
+      body: {
+        error: 'no_valid_rows_after_seller_parser',
+        parsed_rows: parsedRows.slice(0, 3),
+      },
+    };
   }
 
   const cfg = await getConfig();
@@ -850,6 +1053,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'CLEAR_QUEUE') {
+    void clearQueue()
+      .then(() => syncExtensionBadge())
+      .then(() => ({ cleared: true, remaining: 0 }))
+      .then(sendResponse);
+    return true;
+  }
+
   if (msg.type === 'SYNC_BADGE') {
     void syncExtensionBadge().then(() => sendResponse({ ok: true }));
     return true;
@@ -866,11 +1077,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg && msg.type === 'CHECK_SELLER_PAGE') {
-      const rowCount = document.querySelectorAll('table tbody tr').length;
+      const tableCount = document.querySelectorAll('table tbody tr').length;
+      const gridCount = Array.from(
+        document.querySelectorAll('[role="grid"] [role="row"], [data-testid*="table"] [role="row"]'),
+      ).filter((row) => row.querySelectorAll('[role="gridcell"], [role="cell"]').length > 0).length;
       sendResponse({
         ok: true,
         host: location.host,
-        rowCount,
+        rowCount: tableCount > 0 ? tableCount : gridCount,
+        sourceKind: tableCount > 0 ? 'table' : gridCount > 0 ? 'role_grid' : 'none',
       });
     }
   });
@@ -1002,6 +1217,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         line-height: 1.35;
         font-weight: 500;
       }
+      .csvFallbackBox {
+        display: none;
+        margin-bottom: 10px;
+        padding: 8px;
+        border: 1px solid #f59e0b;
+        border-radius: 6px;
+        background: #fffbeb;
+        color: #92400e;
+        font-size: 11px;
+        line-height: 1.35;
+      }
+      .csvFallbackBox button {
+        margin-top: 6px;
+        width: 100%;
+        border-color: #d97706;
+        color: #92400e;
+        font-size: 11px;
+        font-weight: 600;
+      }
       .previewIssues {
         grid-column: 1 / -1;
         font-family: ui-monospace, monospace;
@@ -1115,6 +1349,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       <ul id="previewList" class="previewList"></ul>
     </div>
 
+    <div id="csvFallbackBox" class="csvFallbackBox">
+      <div id="csvFallbackText">Tabela virtualizada ou bloqueada? Exporte o CSV no Seller Center e importe no painel sem enviar linhas ROW-N.</div>
+      <button id="openCsvFallbackBtn" type="button">Abrir importador CSV no painel</button>
+    </div>
+
     <div id="syncMeta" class="meta"></div>
 
     <div class="actions">
@@ -1123,6 +1362,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       <button id="previewBtn" type="button">Pré-visualizar 3 primeiros SKUs</button>
       <button id="captureBtn" type="button" class="primary" disabled>Capturar página atual da TikTok Shop</button>
       <button id="flushBtn" type="button">Forçar reenvio da fila (0)</button>
+      <button id="clearQueueBtn" type="button" disabled>Limpar fila pendente (0)</button>
     </div>
 
     <pre id="statusBox">Pronto.</pre>
@@ -1156,15 +1396,21 @@ const syncMeta = el('syncMeta');
 const previewBox = el('previewBox');
 const previewWarning = el('previewWarning');
 const previewList = el('previewList');
+const csvFallbackBox = el('csvFallbackBox');
+const csvFallbackText = el('csvFallbackText');
+const openCsvFallbackBtn = el('openCsvFallbackBtn');
 const statusBox = el('statusBox');
 const saveBtn = el('saveBtn');
 const testBtn = el('testBtn');
 const previewBtn = el('previewBtn');
 const captureBtn = el('captureBtn');
 const flushBtn = el('flushBtn');
+const clearQueueBtn = el('clearQueueBtn');
 
-const allButtons = [saveBtn, testBtn, previewBtn, captureBtn, flushBtn];
+const allButtons = [saveBtn, testBtn, previewBtn, captureBtn, flushBtn, clearQueueBtn, openCsvFallbackBtn];
 let previewConfirmedKey = null;
+let previewAllRowsBroken = false;
+let currentQueueCount = 0;
 
 function mappingKey(cols) {
   return JSON.stringify(cols);
@@ -1172,7 +1418,8 @@ function mappingKey(cols) {
 
 function syncCaptureGate() {
   const currentKey = mappingKey(readColumnMappingFromForm());
-  captureBtn.disabled = previewConfirmedKey !== currentKey;
+  captureBtn.disabled = previewConfirmedKey !== currentKey || previewAllRowsBroken;
+  clearQueueBtn.disabled = currentQueueCount === 0;
 }
 
 function setBusy(busy) {
@@ -1189,24 +1436,44 @@ function renderPreviewRows(rows) {
       return issues.includes('missing_price') || issues.includes('missing_title');
     });
 
-  if (allMissingPriceOrTitle) {
+  const allBroken =
+    rows.length > 0 &&
+    rows.every((row) => {
+      const issues = Array.isArray(row.issues) ? row.issues : [];
+      return (
+        issues.includes('missing_sku') ||
+        issues.includes('missing_price') ||
+        issues.includes('price_out_of_range')
+      );
+    });
+  previewAllRowsBroken = allBroken;
+
+  if (allBroken || allMissingPriceOrTitle) {
     previewWarning.textContent =
-      'Atenção: todas as linhas estão sem preço ou título. Ajuste o mapeamento de colunas (0..15) antes de enviar.';
+      'Envio bloqueado: linhas com SKU/preço inválidos ou fora de faixa. Ajuste o mapeamento (0..15) ou use o importador CSV.';
     previewWarning.style.display = 'block';
+    csvFallbackText.textContent =
+      'Não enviamos linhas inválidas (ROW-N). Ajuste as colunas (0..15) ou importe o CSV exportado do Seller Center no painel.';
+    csvFallbackBox.style.display = 'block';
   } else if (rows.some((row) => Array.isArray(row.issues) && row.issues.length > 0)) {
     previewWarning.textContent =
       'Aviso: algumas linhas têm campos ausentes. Revise as colunas destacadas abaixo.';
     previewWarning.style.display = 'block';
+    csvFallbackBox.style.display = 'none';
   } else {
     previewWarning.textContent = '';
     previewWarning.style.display = 'none';
+    csvFallbackBox.style.display = 'none';
   }
 
   for (const row of rows.slice(0, 3)) {
     const issues = Array.isArray(row.issues) ? row.issues : [];
     const li = document.createElement('li');
     li.className = 'previewItem';
-    if (issues.includes('missing_price') && issues.includes('missing_title')) {
+    if (
+      issues.includes('price_out_of_range') ||
+      (issues.includes('missing_price') && issues.includes('missing_title'))
+    ) {
       li.className += ' previewItemDanger';
     } else if (issues.length > 0) {
       li.className += ' previewItemWarn';
@@ -1245,10 +1512,12 @@ function renderPreviewRows(rows) {
 
 function invalidatePreview() {
   previewConfirmedKey = null;
+  previewAllRowsBroken = false;
   previewBox.style.display = 'none';
   previewWarning.textContent = '';
   previewWarning.style.display = 'none';
   previewList.textContent = '';
+  csvFallbackBox.style.display = 'none';
   syncCaptureGate();
 }
 
@@ -1282,7 +1551,10 @@ async function refreshState() {
   colInputs.revenueCol.value = String(cols.revenueCol);
   colInputs.stockCol.value = String(cols.stockCol);
   authAlert.style.display = cfg.authRequired ? 'block' : 'none';
+  currentQueueCount = queue.length;
   flushBtn.textContent = \`Forçar reenvio da fila (\${queue.length})\`;
+  clearQueueBtn.textContent = \`Limpar fila pendente (\${queue.length})\`;
+  clearQueueBtn.disabled = queue.length === 0;
   syncMeta.textContent = cfg.lastSyncAt
     ? \`Última sincronização: \${new Date(cfg.lastSyncAt).toLocaleString('pt-BR')}\`
     : 'Nenhuma sincronização registrada ainda.';
@@ -1332,11 +1604,23 @@ async function handlePreviewCurrentTab() {
     if (resp && resp.ok && Array.isArray(resp.rows) && resp.rows.length > 0) {
       renderPreviewRows(resp.rows);
       previewConfirmedKey = mappingKey(cols);
-      statusBox.textContent = resp.allMissingPriceOrTitle
-        ? 'Atenção: todas as linhas vieram sem preço ou título. Ajuste o mapeamento de colunas.'
-        : 'Prévia validada com ' + resp.rows.length + ' SKU(s). Confira acima e clique em Capturar para enviar.';
+      statusBox.textContent =
+        resp.allRowsBroken || resp.allMissingPriceOrTitle
+          ? 'Envio bloqueado: todas as linhas estão incompletas ou com preço fora de faixa. Ajuste colunas (0..15) ou use CSV.'
+          : 'Prévia validada com ' + resp.rows.length + ' SKU(s) via ' + (resp.sourceKind || 'table') + '. Confira acima e clique em Capturar.';
     } else {
       invalidatePreview();
+      if (
+        resp &&
+        (resp.error === 'no_table_rows_detected' ||
+          resp.error === 'no_valid_product_rows_detected' ||
+          resp.error === 'scripting_blocked_use_csv')
+      ) {
+        csvFallbackText.textContent =
+          resp.hint ||
+          'Não foi possível ler a tabela desta página. Exporte o CSV no Seller Center e importe pelo painel.';
+        csvFallbackBox.style.display = 'block';
+      }
       statusBox.textContent = JSON.stringify(resp || { ok: false, error: 'preview_failed' }, null, 2);
     }
     await refreshState();
@@ -1348,10 +1632,18 @@ async function handlePreviewCurrentTab() {
   }
 }
 
+async function handleOpenCsvFallback() {
+  const cfg = await getConfig();
+  const baseUrl = String(cfg.apiBaseUrl || 'https://validado.croca.shop').replace(/\\/+$/, '');
+  if (chrome.tabs && typeof chrome.tabs.create === 'function') {
+    await chrome.tabs.create({ url: baseUrl + '/' });
+  }
+}
+
 async function handleCaptureWithMapping() {
   const cols = await saveColumnMapping(readColumnMappingFromForm());
-  if (previewConfirmedKey !== mappingKey(cols)) {
-    statusBox.textContent = 'Execute a pré-visualização dos 3 primeiros SKUs antes de enviar.';
+  if (previewConfirmedKey !== mappingKey(cols) || previewAllRowsBroken) {
+    statusBox.textContent = 'Ajuste as colunas e gere uma prévia válida antes de enviar.';
     syncCaptureGate();
     return;
   }
@@ -1367,6 +1659,8 @@ testBtn.addEventListener('click', () => void sendAction('TEST_CONNECTION'));
 previewBtn.addEventListener('click', () => void handlePreviewCurrentTab());
 captureBtn.addEventListener('click', () => void handleCaptureWithMapping());
 flushBtn.addEventListener('click', () => void sendAction('FLUSH_QUEUE'));
+clearQueueBtn.addEventListener('click', () => void sendAction('CLEAR_QUEUE'));
+openCsvFallbackBtn.addEventListener('click', () => void handleOpenCsvFallback());
 
 syncCaptureGate();
 void refreshState();
@@ -1378,14 +1672,16 @@ void refreshState();
 Arquivos incluídos:
 - manifest.json        (host_permissions alinhado a ${cleanApiBase} + Seller Center)
 - columnMapper.js      (mapeamento configurável de colunas 0..15 em chrome.storage.local)
+- sellerDomExtractor.js (extrator híbrido table e role="grid" virtualizado)
+- sellerTableParser.js (ignora linhas Expandir/resumo e rejeita preços > R$ 100.000)
 - popupPreview.js      (prévia local dry-run dos 3 primeiros SKUs antes do envio)
 - filterAndFlagBatch.js (descarta linhas totalmente vazias e preenche field_flags.missing_fields antes do envio)
 - chunkedSubmit.js     (fatia lotes grandes em chunks com Idempotency-Key determinística e parada em 401/403)
 - badgeSync.js         (badge dinâmico da fila offline: "!" vermelho em 401/403, contagem laranja na fila)
-- cryptoAndQueue.js    (SHA-256, config em chrome.storage.local e fila offline até 100 lotes)
+- cryptoAndQueue.js    (SHA-256, config em chrome.storage.local, fila offline até 100 lotes e limpeza)
 - serviceWorker.js     (envio assinado v1.0.0, chrome.alarms 1h, parada em 401/403, prévia e captura em chunks)
 - sellerCollector.js   (content script passivo nos domínios TikTok Shop Seller Center)
-- popup.html / popup.js (configuração local, seletor de colunas, prévia 3 SKUs, teste 202, captura e fila)
+- popup.html / popup.js (configuração local, seletor de colunas, prévia 3 SKUs, teste 202, captura e limpar fila)
 
 Como instalar:
 1. Descompacte este arquivo .zip em uma pasta local.
@@ -1403,6 +1699,8 @@ Como instalar:
   zip.file('manifest.json', JSON.stringify(manifest, null, 2));
   zip.file('cryptoAndQueue.js', cryptoAndQueueJs);
   zip.file('columnMapper.js', columnMapperJs);
+  zip.file('sellerDomExtractor.js', sellerDomExtractorJs);
+  zip.file('sellerTableParser.js', sellerTableParserJs);
   zip.file('popupPreview.js', popupPreviewJs);
   zip.file('filterAndFlagBatch.js', filterAndFlagBatchJs);
   zip.file('chunkedSubmit.js', chunkedSubmitJs);
