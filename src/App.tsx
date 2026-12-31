@@ -112,6 +112,7 @@ function AppShell() {
   const [authMode, setAuthMode] = useState<AuthMode>('none');
   const [authReady, setAuthReady] = useState(false);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
 
   const [adminAuthStatus, setAdminAuthStatus] = useState<AdminAuthStatus | null>(null);
@@ -165,13 +166,20 @@ function AppShell() {
 
   const refreshServerState = useCallback(async () => {
     const res = await authFetch('/api/state');
-    if (!res.ok) return;
+    if (!res.ok) {
+      if (res.status === 401) {
+        throw new Error('Sessão expirada ou inválida. Entre novamente.');
+      }
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || `Erro ao carregar dados do servidor (HTTP ${res.status}).`);
+    }
     const data = (await res.json()) as {
       bundle: TenantStateBundle;
       diagnostics: OutcomeDiagnostic[];
     };
     setBundle(data.bundle);
     setDiagnostics(data.diagnostics);
+    setWorkspaceError(null);
   }, []);
 
   const attachEventStream = useCallback(
@@ -263,6 +271,74 @@ function AppShell() {
     [refreshServerState, showToast],
   );
 
+  const loadWorkspaceWithFallback = useCallback(
+    async (
+      targetUser: SessionUser,
+      options: { mode: 'firebase' | 'server_only'; idToken?: string },
+    ) => {
+      setLoadingWorkspace(true);
+      setWorkspaceError(null);
+      try {
+        if (options.mode === 'firebase') {
+          const timeoutMs = 10000;
+          const loaded = await Promise.race([
+            loadOrCreateUserWorkspace(
+              targetUser.uid,
+              targetUser.email ?? '',
+              targetUser.displayName ?? '',
+            ),
+            new Promise<never>((_, reject) =>
+              setTimeout(
+                () =>
+                  reject(
+                    new Error(
+                      'Tempo esgotado ao sincronizar com o Firestore (10s). Verifique sua conexão ou abra o painel via servidor.',
+                    ),
+                  ),
+                timeoutMs,
+              ),
+            ),
+          ]);
+          const hydrateRes = await authFetch('/api/sync/hydrate', {
+            method: 'POST',
+            body: JSON.stringify(loaded),
+          });
+          if (!hydrateRes.ok) {
+            const errBody = (await hydrateRes.json().catch(() => ({}))) as { error?: string };
+            throw new Error(
+              errBody.error ||
+                `Não foi possível sincronizar o painel operacional (HTTP ${hydrateRes.status}).`,
+            );
+          }
+          const hydrated = (await hydrateRes.json()) as {
+            bundle: TenantStateBundle;
+            diagnostics: OutcomeDiagnostic[];
+          };
+          setBundle(hydrated.bundle);
+          setDiagnostics(hydrated.diagnostics);
+          if (options.idToken) {
+            attachEventStream(targetUser.uid, options.idToken, true);
+          }
+        } else {
+          await refreshServerState();
+          const token = options.idToken ?? getAdminSessionToken();
+          if (token) {
+            attachEventStream(targetUser.uid, token, false);
+          }
+        }
+      } catch (err) {
+        console.error('Workspace load error:', err);
+        const msg =
+          err instanceof Error ? err.message : 'Erro ao carregar o painel financeiro.';
+        setWorkspaceError(msg);
+        showToast('error', msg);
+      } finally {
+        setLoadingWorkspace(false);
+      }
+    },
+    [attachEventStream, refreshServerState, showToast],
+  );
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
       if (!nextUser && getAdminSessionToken()) {
@@ -281,50 +357,27 @@ function AppShell() {
         setUser(null);
         setBundle(null);
         setDiagnostics([]);
+        setWorkspaceError(null);
         return;
       }
 
       // Firebase sign-in supersedes any local admin session
       setAdminSessionToken(null);
       setAuthMode('firebase');
-      setUser({
+      const sessionUser: SessionUser = {
         uid: nextUser.uid,
         email: nextUser.email,
         displayName: nextUser.displayName,
-      });
+      };
+      setUser(sessionUser);
 
-      setLoadingWorkspace(true);
       try {
-        const loaded = await loadOrCreateUserWorkspace(
-          nextUser.uid,
-          nextUser.email ?? '',
-          nextUser.displayName ?? '',
-        );
-        const hydrateRes = await authFetch('/api/sync/hydrate', {
-          method: 'POST',
-          body: JSON.stringify(loaded),
-        });
-        if (!hydrateRes.ok) {
-          throw new Error('Não foi possível sincronizar o painel operacional.');
-        }
-        const hydrated = (await hydrateRes.json()) as {
-          bundle: TenantStateBundle;
-          diagnostics: OutcomeDiagnostic[];
-        };
-        setBundle(hydrated.bundle);
-        setDiagnostics(hydrated.diagnostics);
-
-        // Abre canal SSE para refletir ingestões da extensão Chrome e workers assíncronos
         const idToken = await nextUser.getIdToken();
-        attachEventStream(nextUser.uid, idToken, true);
+        await loadWorkspaceWithFallback(sessionUser, { mode: 'firebase', idToken });
       } catch (err) {
-        console.error('Workspace load error:', err);
-        showToast(
-          'error',
-          err instanceof Error ? err.message : 'Erro ao carregar o painel financeiro.',
-        );
-      } finally {
-        setLoadingWorkspace(false);
+        const msg = err instanceof Error ? err.message : 'Erro ao obter token de autenticação.';
+        setWorkspaceError(msg);
+        showToast('error', msg);
       }
     });
 
@@ -335,7 +388,7 @@ function AppShell() {
         eventSourceRef.current = null;
       }
     };
-  }, [attachEventStream, showToast]);
+  }, [loadWorkspaceWithFallback, showToast]);
 
   const handleSignIn = async () => {
     setSigningIn(true);
@@ -390,6 +443,8 @@ function AppShell() {
       const data = (await res.json().catch(() => ({}))) as {
         token?: string;
         user?: SessionUser;
+        bundle?: TenantStateBundle;
+        diagnostics?: OutcomeDiagnostic[];
         error?: string;
       };
       if (!res.ok || !data.token || !data.user) {
@@ -399,11 +454,13 @@ function AppShell() {
       setAdminSessionToken(data.token);
       setAuthMode('admin');
       setUser(data.user);
+      setWorkspaceError(null);
       setAdminPassword('');
       setAdminPasswordConfirm('');
-      setLoadingWorkspace(true);
-      try {
-        await refreshServerState();
+
+      if (data.bundle) {
+        setBundle(data.bundle);
+        setDiagnostics(data.diagnostics ?? []);
         attachEventStream(data.user.uid, data.token, false);
         showToast(
           'success',
@@ -411,8 +468,11 @@ function AppShell() {
             ? 'Senha de administrador definida e sessão iniciada.'
             : 'Acesso administrativo liberado.',
         );
-      } finally {
-        setLoadingWorkspace(false);
+      } else {
+        await loadWorkspaceWithFallback(data.user, {
+          mode: 'server_only',
+          idToken: data.token,
+        });
       }
       void loadAdminAuthStatus();
     } catch (err) {
@@ -444,10 +504,12 @@ function AppShell() {
       setUser(null);
       setBundle(null);
       setDiagnostics([]);
+      setWorkspaceError(null);
       setToast(null);
       void loadAdminAuthStatus();
       return;
     }
+    setWorkspaceError(null);
     await logOut();
   };
 
@@ -1285,9 +1347,89 @@ function AppShell() {
   }
 
   if (loadingWorkspace || !bundle) {
+    const showError = Boolean(workspaceError) || (!loadingWorkspace && !bundle);
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] text-sm text-[#475569]">
-        Sincronizando relatórios financeiros e histórico operacional...
+      <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] px-6 py-12">
+        <div className="w-full max-w-md rounded-xl border border-[#E2E8F0] bg-white p-8 text-center">
+          {showError ? (
+            <>
+              <p className="text-sm font-semibold text-[#DC2626]">
+                Não foi possível sincronizar o painel
+              </p>
+              <p className="mt-2 break-words text-xs leading-relaxed text-[#475569]">
+                {workspaceError ||
+                  'A sessão não retornou os dados do painel. Tente novamente ou volte para o login.'}
+              </p>
+              <div className="mt-6 flex flex-col gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!user) return;
+                    if (authMode === 'firebase' && auth.currentUser) {
+                      void auth.currentUser
+                        .getIdToken()
+                        .then((idToken) =>
+                          loadWorkspaceWithFallback(user, { mode: 'firebase', idToken }),
+                        )
+                        .catch((err) =>
+                          setWorkspaceError(
+                            err instanceof Error ? err.message : 'Erro ao renovar autenticação.',
+                          ),
+                        );
+                    } else {
+                      void loadWorkspaceWithFallback(user, { mode: 'server_only' });
+                    }
+                  }}
+                  className="w-full rounded-md bg-[#1D4ED8] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#1E40AF]"
+                >
+                  Tentar novamente
+                </button>
+                {authMode === 'firebase' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!user || !auth.currentUser) return;
+                      void auth.currentUser
+                        .getIdToken()
+                        .then((idToken) =>
+                          loadWorkspaceWithFallback(user, { mode: 'server_only', idToken }),
+                        )
+                        .catch((err) =>
+                          setWorkspaceError(
+                            err instanceof Error ? err.message : 'Erro ao abrir painel.',
+                          ),
+                        );
+                    }}
+                    className="w-full rounded-md border border-[#CBD5E1] bg-white px-4 py-2 text-sm font-medium text-[#0F172A] transition-colors hover:bg-[#F8FAFC]"
+                  >
+                    Abrir painel via servidor
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleLogOut()}
+                  className="w-full rounded-md px-4 py-2 text-xs font-medium text-[#64748B] hover:text-[#0F172A]"
+                >
+                  Voltar ao login
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="mx-auto mb-3 h-6 w-6 animate-spin rounded-full border-2 border-[#CBD5E1] border-t-[#1D4ED8]" />
+              <p className="text-sm text-[#475569]">
+                Sincronizando relatórios financeiros e histórico operacional...
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleLogOut()}
+                className="mt-5 text-xs font-medium text-[#64748B] underline hover:text-[#0F172A]"
+              >
+                Cancelar e voltar ao login
+              </button>
+            </>
+          )}
+        </div>
       </div>
     );
   }

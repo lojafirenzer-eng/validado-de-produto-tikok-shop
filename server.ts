@@ -782,9 +782,14 @@ async function bootstrap() {
     }
     clearAdminAuthRateLimit(clientIp);
     const session = createAdminSession();
-    store.getOrCreateTenant(session.user.uid, session.user.email, session.user.displayName);
+    const bundle = store.getOrCreateTenant(
+      session.user.uid,
+      session.user.email,
+      session.user.displayName,
+    );
+    const diagnostics = computeOutcomeDiagnostics(bundle.decisions, bundle.outcomes);
     res.setHeader('Cache-Control', 'no-store');
-    res.status(201).json(session);
+    res.status(201).json({ ...session, bundle, diagnostics });
   });
 
   app.post('/api/admin/auth/login', async (req: Request, res: Response) => {
@@ -819,9 +824,14 @@ async function bootstrap() {
     }
     clearAdminAuthRateLimit(clientIp);
     const session = createAdminSession();
-    store.getOrCreateTenant(session.user.uid, session.user.email, session.user.displayName);
+    const bundle = store.getOrCreateTenant(
+      session.user.uid,
+      session.user.email,
+      session.user.displayName,
+    );
+    const diagnostics = computeOutcomeDiagnostics(bundle.decisions, bundle.outcomes);
     res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json(session);
+    res.status(200).json({ ...session, bundle, diagnostics });
   });
 
   app.post('/api/admin/auth/logout', (req: Request, res: Response) => {
