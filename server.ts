@@ -16,6 +16,7 @@ import {
   inferSuggestedPhase,
   LlmDecisionSchema,
 } from './src/server/decisionEngine.ts';
+import { validateExtensionEnv } from './src/config/validateExtensionEnv.ts';
 import { buildChromeExtensionZip } from './src/server/extensionPackager.ts';
 import { buildPhase1ValidationFixtures } from './src/server/fixtures.ts';
 import {
@@ -707,17 +708,34 @@ export function createApiApp(): express.Express {
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean);
-  const allowExtensionOrigin = process.env.ALLOW_EXTENSION_ORIGIN !== 'false';
+  const { allowExtensionOrigin, chromeExtensionIds: allowedExtensionIds } =
+    validateExtensionEnv();
+  const allowAnyExtensionInDev =
+    allowedExtensionIds.length === 0 &&
+    allowExtensionOrigin &&
+    process.env.NODE_ENV !== 'production';
 
-  // CORS restrito para rotas /v1 (dashboard, origens configuradas e extensões Chrome — nunca '*')
+  // CORS restrito para rotas /v1 (dashboard, origens configuradas e CHROME_EXTENSION_ID exato — nunca '*')
   app.use('/v1', (req, res, next) => {
     const origin = req.headers.origin;
     const hostOrigin = `${req.protocol}://${req.get('host')}`;
+    let isExtensionAllowed = false;
+    let isDisallowedExtension = false;
+
+    if (origin && origin.startsWith('chrome-extension://')) {
+      const extId = origin.slice('chrome-extension://'.length);
+      if (allowedExtensionIds.includes(extId)) {
+        isExtensionAllowed = true;
+      } else if (allowAnyExtensionInDev && /^[a-p]{32}$/.test(extId)) {
+        isExtensionAllowed = true;
+      } else {
+        isDisallowedExtension = true;
+      }
+    }
+
     const isAllowed =
       origin &&
-      (origin === hostOrigin ||
-        configuredOrigins.includes(origin) ||
-        (allowExtensionOrigin && origin.startsWith('chrome-extension://')));
+      (origin === hostOrigin || configuredOrigins.includes(origin) || isExtensionAllowed);
     if (isAllowed) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
@@ -728,6 +746,12 @@ export function createApiApp(): express.Express {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     }
     if (req.method === 'OPTIONS') {
+      if (origin && !isAllowed) {
+        res.status(403).json({
+          error: isDisallowedExtension ? 'extension_id_not_allowed' : 'origin_not_allowed',
+        });
+        return;
+      }
       res.status(204).end();
       return;
     }
@@ -3043,7 +3067,7 @@ async function bootstrap() {
   });
 }
 
-if (!process.env.VERCEL) {
+if (!process.env.VERCEL && !process.env.VITEST) {
   bootstrap().catch((err) => {
     console.error('Server bootstrap failed:', err);
     process.exit(1);

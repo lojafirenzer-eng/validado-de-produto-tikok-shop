@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Validador de Produtos — AI",
+  "version": "0.5.0",
+  "description": "Coleta autenticada em 1 clique da TikTok Shop Seller Center com prévia dos 3 primeiros SKUs, mapeamento de colunas, assinatura X-Content-SHA256, Idempotency-Key, badge de fila e chrome.alarms.",
+  "permissions": ["storage", "alarms", "activeTab", "scripting"],
+  "host_permissions": [
+    "https://seller-br.tiktok.com/*",
+    "https://seller.tiktokglobalshop.com/*",
+    "https://seller-us.tiktok.com/*"
+  ],
+  "background": {
+    "service_worker": "serviceWorker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Validador de Produtos — AI",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://seller-br.tiktok.com/*",
+        "https://seller.tiktokglobalshop.com/*",
+        "https://seller-us.tiktok.com/*"
+      ],
+      "js": ["sellerCollector.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

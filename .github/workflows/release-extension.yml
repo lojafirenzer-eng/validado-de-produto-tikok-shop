@@ -1,0 +1,65 @@
+name: Release Extension MV3
+
+on:
+  push:
+    tags:
+      - "ext-v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Gerar .zip e .sha256 apenas como artifact sem publicar release"
+        type: boolean
+        default: true
+      api_base_url:
+        description: "URL base da API para injetar no manifest.json"
+        type: string
+        default: "https://ais-dev-csp2ces6gju4fdbhojbhfp-467273287057.us-west1.run.app"
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & build app
+        run: npm run lint && npm run build
+
+      - name: Package MV3 ZIP + SHA-256
+        env:
+          API_BASE_URL: ${{ inputs.api_base_url || vars.EXTENSION_API_BASE_URL || 'https://ais-dev-csp2ces6gju4fdbhojbhfp-467273287057.us-west1.run.app' }}
+        run: node scripts/packageExtensionZip.mjs
+
+      - name: Verify SHA-256 checksum
+        working-directory: artifacts
+        run: sha256sum -c validador-produtos-ai.zip.sha256
+
+      - name: Upload dry-run artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-mv3-dry-run
+          path: |
+            artifacts/validador-produtos-ai.zip
+            artifacts/validador-produtos-ai.zip.sha256
+          retention-days: 14
+
+      - name: Publish GitHub Release assets
+        if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/validador-produtos-ai.zip
+            artifacts/validador-produtos-ai.zip.sha256
+          generate_release_notes: true
