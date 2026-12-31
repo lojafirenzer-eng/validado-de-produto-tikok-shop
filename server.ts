@@ -690,7 +690,7 @@ function enqueueAsyncExecution(ownerId: string, executionId: string) {
   }, 250);
 }
 
-async function bootstrap() {
+export function createApiApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
 
@@ -3013,6 +3013,12 @@ async function bootstrap() {
     });
   });
 
+  return app;
+}
+
+async function bootstrap() {
+  const app = createApiApp();
+
   // =========================================================================
   // 7. VITE DEV MIDDLEWARE / STATIC PRODUCTION DIST
   // =========================================================================
@@ -3037,7 +3043,9 @@ async function bootstrap() {
   });
 }
 
-bootstrap().catch((err) => {
-  console.error('Server bootstrap failed:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  bootstrap().catch((err) => {
+    console.error('Server bootstrap failed:', err);
+    process.exit(1);
+  });
+}

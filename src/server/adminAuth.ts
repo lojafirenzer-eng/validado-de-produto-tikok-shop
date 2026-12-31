@@ -17,15 +17,17 @@ interface AdminCredentialRecord {
   claimedAt: string;
 }
 
-interface AdminSessionRecord {
+interface SignedAdminPayload {
   uid: string;
   email: string;
   name: string;
-  expiresAt: number;
+  exp: number;
+  nonce: string;
 }
 
+const EPHEMERAL_FALLBACK_KEY = crypto.randomBytes(32);
 let claimedCredential: AdminCredentialRecord | null = null;
-const activeSessions = new Map<string, AdminSessionRecord>();
+const revokedSessionHashes = new Map<string, number>();
 const authAttemptsByIp = new Map<string, number[]>();
 
 function sha256Buffer(value: string): Buffer {
@@ -40,7 +42,18 @@ function getEnvAdminPassword(): string {
   return (process.env.ADMIN_PASSWORD ?? '').trim();
 }
 
-async function hashPasswordScrypt(password: string, saltHex?: string): Promise<{ saltHex: string; hashHex: string }> {
+function getSessionSigningKey(): Buffer {
+  const secret = (process.env.ADMIN_SESSION_SECRET ?? '').trim() || getEnvAdminPassword();
+  if (secret.length > 0) {
+    return crypto.createHmac('sha256', secret).update('validador-admin-session-v1').digest();
+  }
+  return EPHEMERAL_FALLBACK_KEY;
+}
+
+async function hashPasswordScrypt(
+  password: string,
+  saltHex?: string,
+): Promise<{ saltHex: string; hashHex: string }> {
   const salt = saltHex ? Buffer.from(saltHex, 'hex') : crypto.randomBytes(16);
   const derived = (await scryptAsync(password, salt, 64)) as Buffer;
   return {
@@ -52,6 +65,10 @@ async function hashPasswordScrypt(password: string, saltHex?: string): Promise<{
 function safeCompareBuffers(a: Buffer, b: Buffer): boolean {
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+function signPayload(payloadB64: string): string {
+  return crypto.createHmac('sha256', getSessionSigningKey()).update(payloadB64).digest('base64url');
 }
 
 export function getAdminAuthStatus(): {
@@ -106,7 +123,6 @@ export async function setupFirstRunAdminPassword(password: string): Promise<
     return { ok: false, code: 'already_claimed' };
   }
   const { saltHex, hashHex } = await hashPasswordScrypt(password);
-  // Re-check atomically after async hash before committing.
   if (getEnvAdminPassword().length > 0) {
     return { ok: false, code: 'already_configured' };
   }
@@ -124,7 +140,6 @@ export async function setupFirstRunAdminPassword(password: string): Promise<
 export async function verifyAdminPassword(password: string): Promise<boolean> {
   const envPass = getEnvAdminPassword();
   if (envPass.length > 0) {
-    // Compare fixed-length SHA-256 digests so timing does not leak length.
     return safeCompareBuffers(sha256Buffer(password), sha256Buffer(envPass));
   }
   if (!claimedCredential) {
@@ -146,24 +161,25 @@ export function createAdminSession(): {
     displayName: string;
   };
 } {
-  const rawToken = `adm_${crypto.randomBytes(32).toString('base64url')}`;
-  const tokenHash = sha256Hex(rawToken);
   const expiresAtMs = Date.now() + SESSION_TTL_MS;
-
-  // Sweep expired sessions opportunistically.
-  const now = Date.now();
-  for (const [hash, rec] of activeSessions) {
-    if (rec.expiresAt <= now) {
-      activeSessions.delete(hash);
-    }
-  }
-
-  activeSessions.set(tokenHash, {
+  const payload: SignedAdminPayload = {
     uid: ADMIN_WORKSPACE_UID,
     email: ADMIN_WORKSPACE_EMAIL,
     name: ADMIN_WORKSPACE_NAME,
-    expiresAt: expiresAtMs,
-  });
+    exp: expiresAtMs,
+    nonce: crypto.randomBytes(12).toString('base64url'),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = signPayload(payloadB64);
+  const rawToken = `adm_${payloadB64}.${sig}`;
+
+  // Clean expired revocations opportunistically.
+  const now = Date.now();
+  for (const [hash, exp] of revokedSessionHashes) {
+    if (exp <= now) {
+      revokedSessionHashes.delete(hash);
+    }
+  }
 
   return {
     token: rawToken,
@@ -185,24 +201,56 @@ export function verifyAdminSessionToken(token: string): {
     return null;
   }
   const tokenHash = sha256Hex(token);
-  const session = activeSessions.get(tokenHash);
-  if (!session) {
+  const revokedExp = revokedSessionHashes.get(tokenHash);
+  if (revokedExp !== undefined) {
+    if (revokedExp <= Date.now()) {
+      revokedSessionHashes.delete(tokenHash);
+    }
     return null;
   }
-  if (session.expiresAt <= Date.now()) {
-    activeSessions.delete(tokenHash);
+
+  const body = token.slice('adm_'.length);
+  const dotIdx = body.indexOf('.');
+  if (dotIdx <= 0) return null;
+
+  const payloadB64 = body.slice(0, dotIdx);
+  const sig = body.slice(dotIdx + 1);
+  if (!payloadB64 || !sig) return null;
+
+  const expectedSig = signPayload(payloadB64);
+  if (!safeCompareBuffers(Buffer.from(sig, 'utf8'), Buffer.from(expectedSig, 'utf8'))) {
     return null;
   }
-  return {
-    uid: session.uid,
-    email: session.email,
-    name: session.name,
-  };
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8'),
+    ) as SignedAdminPayload;
+    if (
+      !parsed ||
+      typeof parsed.uid !== 'string' ||
+      typeof parsed.email !== 'string' ||
+      typeof parsed.name !== 'string' ||
+      typeof parsed.exp !== 'number'
+    ) {
+      return null;
+    }
+    if (parsed.exp <= Date.now()) {
+      return null;
+    }
+    return {
+      uid: parsed.uid,
+      email: parsed.email,
+      name: parsed.name,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function revokeAdminSessionToken(token: string): void {
   if (!token || !token.startsWith('adm_')) {
     return;
   }
-  activeSessions.delete(sha256Hex(token));
+  revokedSessionHashes.set(sha256Hex(token), Date.now() + SESSION_TTL_MS);
 }

@@ -41,6 +41,7 @@ import {
   setAdminSessionToken,
   signInWithGoogle,
 } from './lib/firebase.ts';
+import { buildChromeExtensionZipBlob } from './server/extensionPackager.ts';
 import {
   loadOrCreateUserWorkspace,
   persistAdPlanCreate,
@@ -1082,8 +1083,28 @@ function AppShell() {
     setBusyAction('download_extension');
     try {
       const res = await authFetch('/api/extension/download');
-      if (!res.ok) throw new Error('Falha ao baixar pacote da extensão.');
-      const blob = await res.blob();
+      let blob: Blob;
+      let generatedLocally = false;
+
+      if (res.ok) {
+        blob = await res.blob();
+      } else if (res.status === 404 && bundle) {
+        // Fallback client-side para hospedagem estática (ex.: Vercel sem server.ts)
+        blob = await buildChromeExtensionZipBlob({
+          apiBaseUrl: window.location.origin,
+          tenantId: bundle.profile.tenantId,
+          shopId: bundle.profile.shopId,
+          currency: bundle.profile.currency,
+          timezone: bundle.profile.timezone,
+        });
+        generatedLocally = true;
+      } else {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(
+          errBody.error || `Falha ao baixar pacote da extensão (HTTP ${res.status}).`,
+        );
+      }
+
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -1092,7 +1113,12 @@ function AppShell() {
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      showToast('success', 'Download de validador-tiktok-shop-mv3.zip iniciado.');
+      showToast(
+        'success',
+        generatedLocally
+          ? 'Download de validador-tiktok-shop-mv3.zip gerado localmente. Para ingestão ao vivo da extensão, publique o servidor Express.'
+          : 'Download de validador-tiktok-shop-mv3.zip iniciado.',
+      );
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Erro ao baixar extensão.');
     } finally {

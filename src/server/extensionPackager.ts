@@ -1,12 +1,14 @@
 import JSZip from 'jszip';
 
-export async function buildChromeExtensionZip(params: {
+export interface ChromeExtensionZipParams {
   apiBaseUrl: string;
   tenantId: string;
   shopId: string;
   currency: string;
   timezone: string;
-}): Promise<Buffer> {
+}
+
+function buildExtensionZipObject(params: ChromeExtensionZipParams): JSZip {
   const cleanApiBase = params.apiBaseUrl.replace(/\/+$/, '');
   const apiOriginPattern = `${cleanApiBase}/*`;
 
@@ -490,5 +492,17 @@ loadState();
   zip.file('popup.js', popupJs);
   zip.file('README.txt', readmeTxt);
 
-  return zip.generateAsync({ type: 'nodebuffer' });
+  return zip;
+}
+
+export async function buildChromeExtensionZip(
+  params: ChromeExtensionZipParams,
+): Promise<Buffer> {
+  return buildExtensionZipObject(params).generateAsync({ type: 'nodebuffer' });
+}
+
+export async function buildChromeExtensionZipBlob(
+  params: ChromeExtensionZipParams,
+): Promise<Blob> {
+  return buildExtensionZipObject(params).generateAsync({ type: 'blob' });
 }
